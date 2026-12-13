@@ -21,7 +21,7 @@
 ## Установка
 
 ```bash
-git clone https://github.com/ВАШ_ЛОГИН/helper.git
+git clone https://github.com/grafdetorro/helper.git
 cd helper
 sudo bash helper.sh
 ```
