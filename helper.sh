@@ -2,6 +2,12 @@
 # Copyright (C) 2026 Grafdetorro
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Helper. Установка: bash helper.sh
+# Встроен бывший unify.sh: telemt-panel и WEB-oc-Panel переводятся на 127.0.0.1, вход — только через Helper
+# Helper также предлагает установку панелей: Telemt-Panel (amirotin/telemt_panel)
+# и WEB-oc-Panel (Grafdetorro/web-ocserv-panel), с выбором версии у Telemt-Panel.
+# Без терминала управляется переменными HELPER_* (значения 1|yes|0|no):
+#   HELPER_TP_INSTALL, HELPER_TP_MODE=helper|standalone, HELPER_TP_VERSION=тег,
+#   HELPER_INTEGRATE_TP, HELPER_OCWEB_INSTALL, HELPER_INTEGRATE_OCWEB
 # Команда агента для сервера в РФ показана в панели: Настройки
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Запустите под root"; exit 1; }
@@ -25,17 +31,19 @@ while :; do
   [[ -z $DOMAIN || $DOMAIN =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$ ]] && break
   echo "Неверный домен"
   [ "$TTY" = 1 ] || exit 1
+  unset HELPER_INSTALL_DOMAIN  # иначе цикл вечно берёт то же значение из переменной
 done
 while :; do
   if [ -n "${HELPER_INSTALL_PORT+x}" ]; then PORT=$HELPER_INSTALL_PORT; else ask "Порт панели (Enter: ${OLD_PORT:-4000}): " PORT; fi
   PORT=$(printf %s "$PORT" | LC_ALL=C tr -cd '0-9')
   PORT=${PORT:-${OLD_PORT:-4000}}
-  [[ $PORT =~ ^[0-9]{4,5}$ ]] && ((10#$PORT >= 1024 && 10#$PORT <= 65535)) || { echo "Порт: число 1024-65535"; [ "$TTY" = 1 ] || exit 1; continue; }
+  [[ $PORT =~ ^[0-9]{4,5}$ ]] && ((10#$PORT >= 1024 && 10#$PORT <= 65535)) || { echo "Порт: число 1024-65535"; [ "$TTY" = 1 ] || exit 1; unset HELPER_INSTALL_PORT; continue; }
   PORT=$((10#$PORT))
   [ "$PORT" = "${OLD_PORT:-4000}" ] && [ -f "$UNIT" ] && break
   [ -z "$(ss -Hltn "sport = :$PORT")" ] && break
   echo "Порт $PORT уже занят"
   [ "$TTY" = 1 ] || exit 1
+  unset HELPER_INSTALL_PORT
 done
 export DEBIAN_FRONTEND=noninteractive
 miss=()
@@ -107,8 +115,20 @@ def check_services():
             say("ВНИМАНИЕ", f"{s}: ошибок за 5 минут: {len(bad)}. Последняя: {mask(bad[-1])[:250]}")
 
 
+def telemt_enabled():
+    """telemt есть, включён и отслеживается. Иначе проверки telemt, его панели и серверов Telegram не нужны."""
+    if "telemt" not in SERVICES:
+        return False
+    if not shutil.which("systemctl"):
+        return os.path.exists(TELEMT_CFG)
+    if prop("telemt", "LoadState") != "loaded":
+        return False
+    off = prop("telemt", "UnitFileState") in ("disabled", "masked")
+    return not (off and prop("telemt", "ActiveState") != "active")
+
+
 def check_telemt():
-    if not os.path.exists(TELEMT_CFG):
+    if not telemt_enabled() or not os.path.exists(TELEMT_CFG):
         return
     try:
         with open(TELEMT_CFG, "rb") as f:
@@ -211,7 +231,7 @@ def http_code(url):
 
 
 def check_panel():
-    if shutil.which("systemctl") is None or prop("telemt-panel", "ActiveState") != "active":
+    if not telemt_enabled() or shutil.which("systemctl") is None or prop("telemt-panel", "ActiveState") != "active":
         return
     ports = {l.split()[3].rsplit(":", 1)[1] for l in run("ss", "-ltnp")[1].splitlines()
              if "telemt-panel" in l}
@@ -238,6 +258,8 @@ def check_panel():
 
 
 def check_telegram():
+    if not telemt_enabled():
+        return
     dcs = {"DC1": "149.154.175.50", "DC2": "149.154.167.51", "DC3": "149.154.175.100",
            "DC4": "149.154.167.91", "DC5": "91.108.56.130"}
     down = [n for n, ip in dcs.items() if not tcp(ip, 443)]
@@ -397,10 +419,250 @@ def handle(text, cfg, root, scrub, hide, send):
         text = f"Владелец подтвердил, команда выполнена: {item[0]}\nРезультат:\n{out}\nКоротко объясни результат."
     ask(text, cfg, root, scrub, hide, send)
 AGENT_EOF
+cat > /opt/helper/proxy.py <<'PROXY_EOF'
+"""Встроенный reverse proxy Helper: /telemt/ и /ocserv/ на внутренние порты.
+Доступ только с сессией Helper. Только стандартная библиотека."""
+import http.client, json, os, re, socket, ssl, time, urllib.parse
+
+PANELS = {
+    "/telemt": ("Telemt", int(os.getenv("HELPER_TELEMT_PORT", "8080")), False),   # base_path панели = /telemt, префикс сохраняется
+    "/ocserv": ("W-oc-P", int(os.getenv("HELPER_OCSERV_PORT", "3000")), True),    # префикс срезается, ссылки в HTML переписываются
+}
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+       "transfer-encoding", "upgrade", "proxy-connection"}
+SCHEME = {pre: os.getenv("HELPER_%s_SCHEME" % pre[1:].upper()) for pre in PANELS
+          if os.getenv("HELPER_%s_SCHEME" % pre[1:].upper()) in ("http", "https")}   # иначе определяется при первом запросе
+MAX_BODY = 100 * 1024 * 1024
+_CTX = ssl.create_default_context()
+_CTX.check_hostname, _CTX.verify_mode = False, ssl.CERT_NONE   # только 127.0.0.1
+
+
+THEME = {"id": "dark"}   # выбранная в настройках Helper тема; её же применяем к панелям
+
+
+def _inject_theme(body):
+    """Тема Helper для telemt-panel (стороннее приложение) и обратно: смена темы в самой панели уходит в Helper.
+    Ключ и класс подобраны по типичной схеме useTheme; если у вашей версии панели иначе, поправьте здесь."""
+    js = ("<script>(function(){try{var m=%s,r=document.documentElement,ls=localStorage;"
+          "var sys=function(v){return v=='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):(v=='light'?'light':'dark')};m=sys(m);"
+          "var K=['theme','color-theme','ui-theme','vite-ui-theme'];"
+          "function put(v){K.forEach(function(k){try{if(k=='theme'||ls.getItem(k)!==null)ls.setItem(k,v)}catch(e){}});"
+          "r.classList.remove('light','dark');r.classList.add(v);r.setAttribute('data-theme',v);r.style.colorScheme=v}"
+          "function cur(){var t=ls.getItem('theme'),a=r.getAttribute('data-theme');if(r.classList.contains('light'))return'light';if(r.classList.contains('dark'))return'dark';"
+          "return a=='light'||a=='dark'?a:(t=='light'||t=='dark'?t:m)}"
+          "function tell(c){last=c;try{parent.postMessage({helperTheme:c},location.origin)}catch(e){}}"
+          "put(m);var last=m,t0=Date.now();"
+          "function rep(){if(Date.now()-t0<2500)return;var c=cur();if(c!==last)tell(c)}"
+          "new MutationObserver(rep).observe(r,{attributes:true,attributeFilter:['class','data-theme']});"
+          "setInterval(function(){var t=ls.getItem('theme');if(Date.now()-t0>2500&&(t=='light'||t=='dark')&&t!==last)tell(t)},1000);"
+          "addEventListener('storage',function(e){if(e.key=='helper_th'&&e.newValue){var v=sys(e.newValue);last=v;put(v)}})"
+          "}catch(e){}})()</script>" % json.dumps(THEME["id"])).encode()
+    i = body.lower().find(b"</head>")
+    return body[:i] + js + body[i:] if i >= 0 else js + body
+
+
+def get_json(pre, path, timeout=8):
+    """GET к панели с loopback (для истории действий). None при любой ошибке."""
+    cookie = oc_cookie() if pre == "/ocserv" else None
+    for scheme in ([SCHEME[pre]] if pre in SCHEME else ["http", "https"]):
+        conn = _conn(scheme, PANELS[pre][1], timeout)
+        try:
+            conn.request("GET", path, headers={"Cookie": cookie} if cookie else {})
+            r = conn.getresponse()
+            data = r.read()
+            if r.status == 200:
+                SCHEME[pre] = scheme
+                return json.loads(data)
+        except (OSError, ValueError, http.client.HTTPException, ssl.SSLError):
+            pass
+        finally:
+            conn.close()
+    return None
+
+
+UNITS = {"/telemt": "telemt-panel", "/ocserv": "ocserv-web"}
+
+
+def status(pre):
+    """ok: панель отвечает; down: служба есть, но порт закрыт; absent: панель не установлена."""
+    try:
+        with socket.create_connection(("127.0.0.1", PANELS[pre][1]), timeout=0.5):
+            return "ok"
+    except OSError:
+        pass
+    for d in ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system"):
+        if os.path.exists("%s/%s.service" % (d, UNITS[pre])):
+            return "down"
+    return "absent"
+
+
+def stub(pre, st):
+    """Заглушка вместо панели (HTML-фрагмент в стиле Helper)."""
+    name, port, _ = PANELS[pre]
+    if st == "absent":
+        return (f'<div class="c"><b>{name}-панель не установлена</b>'
+                f'<p>На этом сервере её нет, поэтому открывать нечего. Установите её и снова запустите helper.sh: вкладка появится сама.</p></div>')
+    return (f'<div class="c E"><b>{name}-панель не отвечает</b>'
+            f'<p>Служба {UNITS[pre]} установлена, но порт 127.0.0.1:{port} закрыт.</p>'
+            f'<small>Проверьте: systemctl status {UNITS[pre]}; journalctl -u {UNITS[pre]} -n 30</small></div>')
+
+
+def match(path):
+    """Вернёт (префикс, остаток пути) или None."""
+    p = path.partition("?")[0]
+    for pre in PANELS:
+        if p == pre or p.startswith(pre + "/"):
+            return pre, path[len(pre):]
+    return None
+
+
+def _conn(scheme, port, timeout):
+    if scheme == "https":
+        return http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=_CTX)
+    return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+
+def _rewrite_html(body):
+    for a, b in ((b"'/api/", b"'/ocserv/api/"), (b'"/api/', b'"/ocserv/api/'), (b"`/api/", b"`/ocserv/api/"),
+                 (b"action=/login", b"action=/ocserv/login"), (b"action=/logout", b"action=/ocserv/logout"),
+                 (b'action="/login"', b'action="/ocserv/login"'), (b'action="/logout"', b'action="/ocserv/logout"')):
+        body = body.replace(a, b)
+    return body
+
+
+_OC = {"c": None, "t": 0}
+
+
+def oc_cookie(force=False):
+    """Вход в ocserv-web от имени Helper (пароль в HELPER_OCSERV_PASSWORD), кука ocw кэшируется."""
+    pw = os.getenv("HELPER_OCSERV_PASSWORD")
+    if not pw:
+        return None
+    if not force and _OC["c"] and time.time() - _OC["t"] < 43200:
+        return _OC["c"]
+    for scheme in ([SCHEME["/ocserv"]] if "/ocserv" in SCHEME else ["http", "https"]):
+        conn = _conn(scheme, PANELS["/ocserv"][1], 20)
+        try:
+            conn.request("POST", "/login", body=urllib.parse.urlencode({"p": pw}),
+                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+            r = conn.getresponse()
+            r.read()
+            m = re.search(r"ocw=([^;]+)", r.getheader("Set-Cookie", "") or "")
+            if m:
+                SCHEME["/ocserv"] = scheme
+                _OC.update(c="ocw=" + m.group(1), t=time.time())
+                return _OC["c"]
+        except (OSError, http.client.HTTPException, ssl.SSLError):
+            pass
+        finally:
+            conn.close()
+    return None
+
+
+def forward(h, pre, rest, body):
+    """Отправляет запрос на панель и копирует ответ клиенту. h: обработчик Helper."""
+    name, port, strip = PANELS[pre]
+    path = (rest if rest.startswith("/") else "/" + rest) if strip else h.path
+    ip = h.client_address[0]
+    host = h.headers.get("Host", "")
+    hdr = {}
+    for k, v in h.headers.items():
+        kl = k.lower()
+        if kl in HOP or kl in ("host", "content-length", "accept-encoding", "x-forwarded-for", "x-forwarded-proto",
+                               "x-forwarded-host", "x-real-ip", "cookie"):
+            continue
+        hdr[k] = v
+    auto = pre == "/ocserv" and bool(os.getenv("HELPER_OCSERV_PASSWORD"))
+    drop = ("sid=", "ocw=") if auto else ("sid=",)
+    cookies = "; ".join(c.strip() for c in h.headers.get("Cookie", "").split(";")
+                        if c.strip() and not c.strip().startswith(drop))   # сессию Helper панелям не отдаём
+    login = oc_cookie() if auto else None
+    if login:
+        cookies = (cookies + "; " if cookies else "") + login
+    if cookies:
+        hdr["Cookie"] = cookies
+    hdr.update({"Host": host, "X-Forwarded-For": ip, "X-Real-IP": ip, "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": host, "Accept-Encoding": "identity", "Connection": "close"})
+    if body is not None:
+        hdr["Content-Length"] = str(len(body))
+    stream = "text/event-stream" in h.headers.get("Accept", "")
+    order = [SCHEME[pre]] if pre in SCHEME else ["http", "https"]
+    resp = conn = None
+    for scheme in order:
+        conn = _conn(scheme, port, None if stream else 120)
+        try:
+            conn.request(h.command, path, body=body, headers=hdr)
+            resp = conn.getresponse()
+            SCHEME[pre] = scheme
+            if auto and resp.status == 401:   # кука устарела: входим заново и повторяем один раз
+                resp.read()
+                conn.close()
+                fresh = oc_cookie(True)
+                if fresh:
+                    rest_c = "; ".join(c for c in cookies.split("; ") if c and not c.startswith("ocw="))
+                    hdr["Cookie"] = (rest_c + "; " if rest_c else "") + fresh
+                    conn = _conn(scheme, port, 120)
+                    conn.request(h.command, path, body=body, headers=hdr)
+                    resp = conn.getresponse()
+            break
+        except (OSError, http.client.HTTPException, ssl.SSLError):
+            conn.close()
+            resp = None
+    if resp is None:
+        SCHEME.pop(pre, None)
+        return h.reply(stub(pre, status(pre)), 502)
+    ctype = resp.getheader("Content-Type", "")
+    rewrite = (strip or pre == "/telemt") and h.command != "HEAD" and ctype.startswith("text/html")
+    data = None
+    if rewrite:
+        data = resp.read()
+        if strip:
+            data = _rewrite_html(data)
+        if pre == "/telemt":
+            data = _inject_theme(data)
+    h.send_response(resp.status)
+    for k, v in resp.getheaders():
+        kl = k.lower()
+        if kl in HOP or kl in ("content-length", "x-frame-options", "connection", "server", "date", "cache-control"):
+            continue
+        if kl == "content-security-policy":
+            v = re.sub(r"frame-ancestors[^;]*;?", "", v).strip().strip(";")
+            if not v:
+                continue
+        if strip and kl == "location" and v.startswith("/") and not v.startswith("//"):
+            v = pre + v
+        if strip and kl == "set-cookie":
+            v = re.sub(r"(?i)\bPath=/(?=;|$)", "Path=" + pre + "/", v)
+        h.send_header(k, v)
+    h.send_header("X-Frame-Options", "SAMEORIGIN")
+    h.send_header("Cache-Control", resp.getheader("Cache-Control", "no-store"))
+    h.send_header("Connection", "close")
+    h.close_connection = True
+    if data is not None:
+        h.send_header("Content-Length", str(len(data)))
+        h.end_headers()
+        h.wfile.write(data)
+    else:
+        cl = resp.getheader("Content-Length")
+        if cl:
+            h.send_header("Content-Length", cl)
+        h.end_headers()
+        if h.command != "HEAD":
+            try:
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    h.wfile.write(chunk)
+                    h.wfile.flush()
+            except (OSError, http.client.HTTPException):
+                pass
+    conn.close()
+PROXY_EOF
 cat > /opt/helper/helper.py <<'HELPER_EOF'
 #!/usr/bin/env python3
 """Helper: панель мониторинга с паролем, уведомлениями и кнопками исправления."""
-import difflib, getpass, hashlib, hmac, html, json, os, re, secrets, shutil, socket, ssl, subprocess, sys, threading, time
+import difflib, getpass, glob, hashlib, ipaddress, shlex, hmac, html, json, os, re, secrets, shutil, socket, ssl, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -408,12 +670,13 @@ import agent
 import doctor
 import kb
 import ext
+import proxy
 
 BASE = os.getenv("HELPER_DIR", "/var/lib/helper")
 CONF, HIST = BASE + "/config.json", os.getenv("HELPER_HIST", "/opt/helper/history")
 ROOT = os.getenv("HELPER_ROOT", "sudo -n /usr/local/sbin/helper-root").split()
 FILES = list(kb.CONFIGS.values())
-cfg = {"name": "Мой сервер", "offset": 0, "services": list(doctor.SERVICES), "domains": [], "token": "", "chat": "", "salt": "", "hash": "", "report": "", "known": [], "ai_url": "", "ai_key": "", "ai_model": "", "domain": "", "last_ping": 0, "seen": False}
+cfg = {"name": "Мой сервер", "offset": 0, "services": list(doctor.SERVICES), "domains": [], "token": "", "chat": "", "salt": "", "hash": "", "report": "", "known": [], "ai_url": "", "ai_key": "", "ai_model": "", "domain": "", "last_ping": 0, "seen": False, "theme": "dark"}
 state = {"res": [], "at": "-", "ping": time.time()}
 sessions, fails = {}, {}
 lock, login_lock = threading.RLock(), threading.Lock()
@@ -450,7 +713,6 @@ def scrub(s):
         (r"(?i)(?<![\w:])(([0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}|([0-9a-f]{1,4}:)+:([0-9a-f]{1,4}(:[0-9a-f]{1,4})*)?)(?![\w:])", "<ip>"),
         (r"(?i)(\b(?:invalid user|user(?:name)?|password for|publickey for)(?:\s*[=:]\s*|\s+)[`'\"«]?)(?!invalid\b)[\w.-]+", r"\1<логин>"),
         (r"\b(main|worker|sec-mod)\[(?!\d+\])[^\]]+\]", r"\1[<логин>]"),
-        (r"(?i)\b([a-z0-9-]+\.)+(com|net|org|ru|online|info|io|su|pro|xyz|top|site|dev)\b", "<домен>"),
     ):
         s = re.sub(rx, to, s)
     return s
@@ -528,10 +790,12 @@ def rf_status():
 
 
 def snapshot(path):
+    snapshot_data(path.strip("/").replace("/", "_"), open(path, "rb").read())
+
+
+def snapshot_data(name, data):
     os.makedirs(HIST, mode=0o700, exist_ok=True)
-    name = path.strip("/").replace("/", "_")
     old = sorted(f for f in os.listdir(HIST) if f.endswith("@" + name))
-    data = open(path, "rb").read()
     if not old or open(f"{HIST}/{old[-1]}", "rb").read() != data:
         try:
             with open(os.open(f"{HIST}/{time.strftime('%Y%m%d-%H%M%S')}@{name}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
@@ -549,18 +813,45 @@ def root(*args):
 
 
 def refresh():
+    out = root("check")  # долгая часть: без общего замка, чтобы страницы и кнопки не ждали
     with lock:
-        out = root("check")
         res, state["fw"] = out["res"], out["fw"]
         doctor.results.clear()
         check_rf()
         state.update(res=res + [(l, t, h, None if l == "OK" else kb.explain(t)) for l, t, h in doctor.results], at=time.strftime("%d.%m %H:%M:%S"))
 
 
+_rs, _rs_lock = {"run": False, "again": False}, threading.Lock()
+
+
+def refresh_soon():
+    """Обновить проверку в фоне; параллельные запросы схлопываются в один повтор."""
+    with _rs_lock:
+        if _rs["run"]:
+            _rs["again"] = True
+            return
+        _rs["run"] = True
+
+    def work():
+        while True:
+            try:
+                refresh()
+            except Exception as e:
+                print("refresh:", e, flush=True)
+            with _rs_lock:
+                if _rs["again"]:
+                    _rs["again"] = False
+                    continue
+                _rs["run"] = False
+                return
+    threading.Thread(target=work, daemon=True).start()
+
+
 def monitor():
     while True:
         try:
             refresh()
+            cert_watch()
             with lock:
                 bad = {}
                 for l, t, _, d in state["res"]:
@@ -584,7 +875,7 @@ def monitor():
 
 def history():
     """Изменения файлов (новые сверху) и исходные копии."""
-    paths = {p.strip("/").replace("/", "_"): p for p in FILES}
+    paths = sources()
     files = sorted(os.listdir(HIST)) if os.path.isdir(HIST) else []
     prev, out = {}, []
     for f in files:
@@ -595,7 +886,8 @@ def history():
             diff = [l for l in list(difflib.unified_diff(prev[name], text, lineterm="", n=0))[2:] if l[:1] in ("+", "-")]
         prev[name] = text
         at = time.strftime("%d.%m.%Y %H:%M", time.strptime(stamp, "%Y%m%d-%H%M%S"))
-        out.append({"path": paths.get(name, name), "at": at, "diff": diff})
+        lab, tag = paths.get(name, (name, ""))
+        out.append({"path": lab, "tag": tag, "at": at, "diff": diff})
     out.reverse()
     return [x for x in out if x["diff"] is not None][:30] + [x for x in out if x["diff"] is None]
 
@@ -706,6 +998,18 @@ DOMAIN_RX = r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
 HOOK = "/etc/letsencrypt/renewal-hooks/deploy/helper-copy.sh"
 
 
+def _put_pem(cert, key):
+    """root: кладёт сертификат и ключ в папку Helper (владелец — пользователь панели)."""
+    own = os.stat(BASE)
+    for data, dst in ((cert, "cert.pem"), (key, "key.pem")):
+        tmp = f"{BASE}/.{dst}.{secrets.token_hex(8)}"
+        # O_EXCL: не переходим по подложенным ссылкам в папке пользователя панели
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(data)
+            os.fchown(f.fileno(), own.st_uid, own.st_gid)
+        os.replace(tmp, f"{BASE}/{dst}")
+
+
 def cert_sync(dom):
     """root: копия сертификата Let's Encrypt для панели и хук продления."""
     if not re.fullmatch(DOMAIN_RX, dom):
@@ -713,22 +1017,246 @@ def cert_sync(dom):
     src = f"/etc/letsencrypt/live/{dom}"
     if not os.path.isfile(src + "/fullchain.pem"):
         raise ValueError(f"сертификат {dom} не найден")
-    own = os.stat(BASE)
-    for name, dst in (("fullchain.pem", "cert.pem"), ("privkey.pem", "key.pem")):
-        with open(f"{src}/{name}", "rb") as f:
-            data = f.read()
-        tmp = f"{BASE}/.{dst}.{secrets.token_hex(8)}"
-        # O_EXCL: не переходим по подложенным ссылкам в папке пользователя панели
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-            f.write(data)
-            os.fchown(f.fileno(), own.st_uid, own.st_gid)
-        os.replace(tmp, f"{BASE}/{dst}")
+    _put_pem(open(f"{src}/fullchain.pem", "rb").read(), open(f"{src}/privkey.pem", "rb").read())
     os.makedirs(os.path.dirname(HOOK), exist_ok=True)
     with open(HOOK, "w") as f:
-        f.write("#!/bin/sh\n# helper: обновлённый сертификат для панели\n"
-                f'case " $RENEWED_DOMAINS " in *" {dom} "*) /usr/local/sbin/helper-root cert-sync {dom} && systemctl restart helper;; esac\n')
+        f.write("#!/bin/sh\n# helper: обновлённый сертификат для панели и ocserv\n"
+                f'case " $RENEWED_DOMAINS " in *" {dom} "*) /usr/local/sbin/helper-root cert-sync {dom} && systemctl restart helper;\n'
+                f'  grep -qs "/etc/letsencrypt/live/{dom}/" /etc/ocserv/ocserv.conf && occtl reload;; esac\n')
     os.chmod(HOOK, 0o755)
     return "ok"
+
+
+PATH_RX = r"/[\w@+./-]{1,300}"
+CERT_BLOCK = re.compile(rb"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
+KEY_BLOCK = re.compile(rb"-----BEGIN ((?:ENCRYPTED |RSA |EC )?PRIVATE KEY)-----[A-Za-z0-9+/=:,\-\s]+?-----END \1-----")
+
+
+def _read_pair(cpath, kpath):
+    """root: читает свои файлы сертификата и ключа, оставляет только блоки PEM и проверяет, что они пара."""
+    if not (re.fullmatch(PATH_RX, cpath or "") and re.fullmatch(PATH_RX, kpath or "")):
+        raise ValueError("нужны полные пути к файлам сертификата и ключа")
+    for p in (cpath, kpath):
+        if not os.path.isfile(p):
+            raise ValueError(f"файл не найден или нет доступа: {p}")
+        if os.path.getsize(p) > 200000:
+            raise ValueError(f"слишком большой файл: {p}")
+    cdata, kdata = open(cpath, "rb").read(), open(kpath, "rb").read()
+    certs = CERT_BLOCK.findall(cdata)
+    key = KEY_BLOCK.search(kdata)
+    if not certs:
+        raise ValueError("в файле сертификата нет блока CERTIFICATE (нужен PEM, лучше fullchain)")
+    if not key:
+        raise ValueError("в файле ключа нет закрытого ключа в формате PEM")
+    if key[1].startswith(b"ENCRYPTED"):
+        raise ValueError("ключ зашифрован паролем: нужен ключ без пароля")
+    cert_pem, key_pem = b"\n".join(certs) + b"\n", key[0] + b"\n"
+    tmp = f"/run/helper-cert-{secrets.token_hex(6)}"
+    os.makedirs(tmp, mode=0o700)
+    try:
+        for name, data in (("c", cert_pem), ("k", key_pem)):
+            with open(os.open(f"{tmp}/{name}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                f.write(data)
+        c1, pub1 = doctor.run("openssl", "x509", "-noout", "-pubkey", "-in", f"{tmp}/c")
+        c2, pub2 = doctor.run("openssl", "pkey", "-pubout", "-in", f"{tmp}/k")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if c1 or c2:
+        raise ValueError("файлы не удалось прочитать как сертификат и ключ")
+    if pub1.strip() != pub2.strip():
+        raise ValueError("ключ не подходит к сертификату")
+    return cert_pem, key_pem
+
+
+def cert_own(arg):
+    """root: свой сертификат по путям; копия для Helper. since — прежняя метка времени: без изменений ничего не делаем."""
+    d = json.loads(arg)
+    cpath, kpath = d.get("cert", ""), d.get("key", "")
+    try:
+        mt = int(max(os.path.getmtime(cpath), os.path.getmtime(kpath)))
+    except OSError:
+        mt = 0
+    if d.get("since") and mt == d["since"]:
+        return {"same": True, "mt": mt}
+    cert_pem, key_pem = _read_pair(cpath, kpath)
+    _put_pem(cert_pem, key_pem)
+    return {"cert": cpath, "key": kpath, "mt": mt}
+
+
+def cert_self(arg):
+    """root: самоподписанный сертификат для домена или IP."""
+    import tempfile
+    host = json.loads(arg).get("host", "").strip().lower()
+    try:
+        ipaddress.ip_address(host)
+        san = f"IP:{host}"
+    except ValueError:
+        if not re.fullmatch(DOMAIN_RX, host):
+            raise ValueError("укажите домен или IP-адрес")
+        san = f"DNS:{host}"
+    tmp = tempfile.mkdtemp(prefix="helper-cert-")
+    try:
+        code, out = doctor.run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825", "-subj", f"/CN={host}",
+                               "-addext", f"subjectAltName={san}", "-keyout", tmp + "/k", "-out", tmp + "/c")
+        if code:
+            raise ValueError("openssl: " + " ".join(out.split())[-200:])
+        _put_pem(open(tmp + "/c", "rb").read(), open(tmp + "/k", "rb").read())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {"cert": BASE + "/cert.pem", "key": BASE + "/key.pem", "mt": 0}
+
+
+OC_CONF, OC_SSL = "/etc/ocserv/ocserv.conf", "/etc/ocserv/helper-ssl"
+
+
+def cert_ocserv(arg):
+    """root: подставляет сертификат в ocserv.conf (с копией конфига) и перечитывает ocserv."""
+    d = json.loads(arg)
+    cpath, kpath = d.get("cert", ""), d.get("key", "")
+    if not os.path.isfile(OC_CONF):
+        raise ValueError("ocserv.conf не найден")
+    cert_pem, key_pem = _read_pair(cpath, kpath)
+    if cpath.startswith("/etc/letsencrypt/live/") and kpath.startswith("/etc/letsencrypt/live/") and ".." not in cpath + kpath:
+        use_c, use_k = cpath, kpath  # ссылки live обновляются при продлении
+    else:
+        os.makedirs(OC_SSL, mode=0o700, exist_ok=True)
+        use_c, use_k = OC_SSL + "/server-cert.pem", OC_SSL + "/server-key.pem"
+        for path, data, mode in ((use_c, cert_pem, 0o644), (use_k, key_pem, 0o600)):
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "wb") as f:
+                f.write(data)
+            os.chmod(path, mode)
+    text = open(OC_CONF, errors="replace").read()
+    out, got_c, got_k = [], False, False
+    for l in text.splitlines():
+        if re.match(r"\s*server-cert\s*=", l):
+            if not got_c:
+                out.append(f"server-cert = {use_c}")
+                got_c = True
+            continue
+        if re.match(r"\s*server-key\s*=", l):
+            if not got_k:
+                out.append(f"server-key = {use_k}")
+                got_k = True
+            continue
+        out.append(l)
+    if not got_c:
+        out.append(f"server-cert = {use_c}")
+    if not got_k:
+        out.append(f"server-key = {use_k}")
+    new = "\n".join(out) + "\n"
+    if new.rstrip("\n") == text.rstrip("\n"):
+        return {"msg": "ocserv уже использует этот сертификат"}
+    bak = f"{OC_CONF}.bak-helper-{time.strftime('%Y%m%d-%H%M%S')}"
+    st = os.stat(OC_CONF)
+    shutil.copy2(OC_CONF, bak)
+    tmp = OC_CONF + f".tmp{secrets.token_hex(4)}"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(new)
+    os.chmod(tmp, st.st_mode & 0o777)
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, OC_CONF)
+    code, msg = doctor.run("occtl", "reload")
+    if code:
+        shutil.copy2(bak, OC_CONF)
+        raise ValueError("ocserv не принял конфиг, вернул прежний: " + " ".join(msg.split())[-200:])
+    kb.note("OCserv: подключён сертификат из Helper (копия конфига " + bak + ")", "ocserv")
+    return {"msg": f"ocserv перечитал конфиг, копия прежнего: {bak}"}
+
+
+def cert_describe(path):
+    """Тип, домены и срок сертификата из файла (читает openssl)."""
+    info = {"path": path, "kind": "", "cn": "", "domains": [], "end": "", "days": None, "error": ""}
+    code, out = doctor.run("openssl", "x509", "-noout", "-subject", "-issuer", "-enddate", "-ext", "subjectAltName", "-in", path)
+    if code:
+        code, out = doctor.run("openssl", "x509", "-noout", "-subject", "-issuer", "-enddate", "-in", path)
+    if code or "notAfter" not in out:
+        info["error"] = "не удалось прочитать сертификат"
+        return info
+    f = {}
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        f.setdefault(k.strip(), v.strip())
+    sub, iss = f.get("subject", ""), f.get("issuer", "")
+    cn = lambda x: (re.search(r"CN\s*=\s*([^,/]+)", x) or re.search(r"O\s*=\s*([^,/]+)", x) or [None, ""])[1].strip()
+    info["cn"] = cn(sub)
+    info["domains"] = re.findall(r"(?:DNS|IP Address):([^\s,]+)", out)[:8]
+    info["kind"] = "самоподписанный" if iss and iss == sub else "Let's Encrypt" if "let's encrypt" in iss.lower() else "сторонний"
+    try:
+        mon = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+        m, d, _, y = f["notAfter"].split()[:4]
+        dt = time.mktime((int(y), mon.index(m) + 1, int(d), 0, 0, 0, 0, 0, 0))
+        info["end"] = time.strftime("%Y-%m-%d", time.localtime(dt))
+        info["days"] = int((dt - time.time()) // 86400)
+    except (KeyError, ValueError):
+        info["end"] = f.get("notAfter", "")
+    return info
+
+
+def cert_status_root():
+    """root: сертификаты ocserv из ocserv.conf."""
+    paths = []
+    try:
+        for l in open(OC_CONF, errors="replace"):
+            m = re.match(r"\s*server-cert\s*=\s*(\S+)", l)
+            if m and m[1] not in paths:
+                paths.append(m[1])
+    except OSError:
+        pass
+    return [cert_describe(x) for x in paths[:4]]
+
+
+CERT_CACHE = {"helper": None, "at": 0, "oc": [], "oc_at": 0}
+
+
+def cert_refresh(force=False):
+    """Helper читает свой сертификат сам (кэш 2 минуты); ocserv через root-помощника только по force: из монитора и при настройке."""
+    now = time.time()
+    if force or now - CERT_CACHE["at"] > 120:
+        CERT_CACHE.update(helper=cert_describe(BASE + "/cert.pem"), at=now)
+    if force:
+        try:
+            CERT_CACHE.update(oc=root("cert-status"), oc_at=now)
+        except Exception as e:
+            print("cert-status:", e, flush=True)
+
+
+def cert_watch():
+    """Монитор: обновляет метки, подхватывает продлённый свой сертификат (режим «свой путь»)."""
+    try:
+        cert_refresh(True)
+        if cfg.get("cert_mode") == "own" and cfg.get("cert_src"):
+            r = root("cert-own", json.dumps({**cfg["cert_src"], "since": cfg.get("cert_mt", 0)}))
+            if not r.get("same"):
+                for ctx in TLS:
+                    ctx.load_cert_chain(BASE + "/cert.pem", BASE + "/key.pem")
+                with lock:
+                    cfg["cert_mt"] = r["mt"]
+                    save()
+                if cfg.get("cert_oc"):
+                    root("cert-ocserv", json.dumps(cfg["cert_src"]))
+                cert_refresh(True)
+    except Exception as e:
+        print("cert_watch:", e, flush=True)
+
+
+def cert_chips():
+    """Метки сертификатов рядом с логотипом."""
+    cert_refresh()
+    out = ""
+
+    def chip(label, c):
+        if not c or c.get("error"):
+            return ""
+        d = c["days"]
+        cls = "E" if d is None or d < 0 else "W" if d < 14 else "O"
+        left = "истёк" if d is not None and d < 0 else (f"{d} дн." if d is not None else "срок неизвестен")
+        name = c["domains"][0] if c["domains"] else c["cn"]
+        tip = f'{c["kind"]} · {name} · до {c["end"]}'
+        return f'<a class="cc {cls}" href="/settings#cert" title="{E(tip)}">🔒 {E(label)} · {E(c["kind"])} · {E(left)}</a>'
+    out += chip("Helper", CERT_CACHE["helper"])
+    for c in CERT_CACHE["oc"] or []:
+        out += chip("OCserv", c)
+    return f'<span class="ccs">{out}</span>' if out else ""
 
 
 def cert_issue(dom, mail):
@@ -755,6 +1283,252 @@ def cert_info():
     return kind, cn(sub), f.get("notAfter", "")
 
 
+# ---------- firewall (iptables IPv4): просмотр, добавление, удаление, сохранение ----------
+FW_CH = ("INPUT", "FORWARD", "OUTPUT")
+RULES_V4 = "/etc/iptables/rules.v4"
+
+
+def _ipt(*a):
+    code, out = doctor.run("iptables", "-w", "5", *a)
+    if code:
+        raise ValueError("iptables: " + ((out.strip().splitlines() or ["ошибка"])[-1])[:200])
+    return out
+
+
+def ports_of(spec):
+    """'80,443,1000:2000' -> список (от, до)."""
+    out = []
+    for part in (spec or "").split(","):
+        a, _, b = part.partition(":")
+        if a.isdigit():
+            out.append((int(a), int(b) if b.isdigit() else int(a)))
+    return out
+
+
+def hits(spec, protected):
+    return any(a <= p <= b for a, b in ports_of(spec) for p in protected)
+
+
+def protected_ports(extra=()):
+    ports = {22, *[int(x) for x in extra if str(x).isdigit()]}
+    try:
+        for m in re.finditer(r"(?im)^\s*Port\s+(\d{1,5})\b", open("/etc/ssh/sshd_config", errors="replace").read()):
+            ports.add(int(m[1]))
+    except OSError:
+        pass
+    return ports
+
+
+def fw_parse():
+    pol, rules, n = {}, [], {}
+    for line in _ipt("-S").splitlines():
+        try:
+            p = shlex.split(line)
+        except ValueError:
+            continue
+        if len(p) >= 3 and p[0] == "-P" and p[1] in FW_CH:
+            pol[p[1]] = p[2]
+        elif len(p) >= 2 and p[0] == "-A" and p[1] in FW_CH:
+            ch = p[1]
+            n[ch] = n.get(ch, 0) + 1
+            t = p[2:]
+
+            def get(k):
+                return t[t.index(k) + 1] if k in t and t.index(k) + 1 < len(t) else ""
+
+            ms = ""
+            if "--match-set" in t:
+                i = t.index("--match-set")
+                ms = "ipset " + t[i + 1] + (" (" + t[i + 2] + ")" if i + 2 < len(t) else "")
+            tgt = get("-j") or get("-g")
+            rules.append({"id": f"{ch}:{n[ch]}:{hashlib.sha1(line.encode()).hexdigest()[:10]}", "chain": ch, "n": n[ch],
+                          "proto": get("-p"), "port": get("--dport") or get("--dports"), "src": get("-s"), "dst": get("-d"),
+                          "set": ms, "in": get("-i"), "out": get("-o"), "state": get("--state") or get("--ctstate"),
+                          "target": tgt, "comment": get("--comment"), "edit": tgt in ("ACCEPT", "DROP", "REJECT"),
+                          "raw": line, "tokens": t})
+    return pol, rules
+
+
+def _norm(text):
+    return "\n".join(re.sub(r"\[\d+:\d+\]", "[0:0]", l) for l in text.splitlines() if l and not l.startswith("#"))
+
+
+def fw_saved():
+    """None: файла нет; True: совпадает с текущими правилами; False: есть несохранённые изменения."""
+    if not os.path.exists(RULES_V4):
+        return None
+    code, cur = doctor.run("iptables-save")
+    return None if code else _norm(cur) == _norm(open(RULES_V4, errors="replace").read())
+
+
+def fw_list():
+    pol, rules = fw_parse()
+    sets = [l.strip() for l in doctor.run("ipset", "list", "-n")[1].splitlines() if re.fullmatch(r"[\w.:-]{1,31}", l.strip())] if shutil.which("ipset") else []
+    for r in rules:
+        del r["tokens"]
+    return {"policy": pol, "rules": rules, "sets": sets, "saved": fw_saved(),
+            "ufw": "Status: active" in doctor.run("ufw", "status")[1]}
+
+
+def fw_del(arg):
+    d = json.loads(arg)
+    pol, rules = fw_parse()
+    r = next((x for x in rules if x["id"] == d.get("id")), None)
+    if not r:
+        raise ValueError("список правил изменился, обновите страницу")
+    if not r["edit"]:
+        raise ValueError("это служебное правило (переход в другую цепочку), удалять его здесь нельзя")
+    if r["target"] == "ACCEPT" and r["chain"] == "INPUT" and hits(r["port"], protected_ports(d.get("protect", []))) and not d.get("force"):
+        raise ValueError("правило открывает доступ к панели или SSH, удаление нужно подтвердить")
+    _ipt("-D", r["chain"], *r["tokens"])
+    kb.note(f"Firewall: удалено правило {r['chain']} #{r['n']}: {r['raw'][:160]}", "iptables")
+    return {"msg": f"Правило удалено ({r['chain']} #{r['n']}). Чтобы оно не вернулось после перезагрузки, нажмите «Сохранить правила»."}
+
+
+def fw_add(arg):
+    d = json.loads(arg)
+    ch, act, proto = d.get("chain"), d.get("action"), d.get("proto") or "tcp"
+    port, who = (d.get("port") or "").replace(" ", ""), (d.get("src") or "").strip()
+    if ch not in FW_CH or act not in ("ACCEPT", "DROP") or proto not in ("tcp", "udp", "all"):
+        raise ValueError("неверные параметры правила")
+    if not port and not who:
+        raise ValueError("укажите порт или адрес: правило для всего подряд не создаём")
+    if port:
+        if proto == "all":
+            raise ValueError("для порта выберите tcp или udp")
+        parts = port.split(",")
+        if len(parts) > 15 or not all(re.fullmatch(r"\d{1,5}(:\d{1,5})?", x) for x in parts):
+            raise ValueError("порт: число, список через запятую или диапазон 1000:2000")
+        for a, b in ports_of(port):
+            if not (1 <= a <= b <= 65535):
+                raise ValueError("порт должен быть от 1 до 65535")
+    flag, side = ("-d", "dst") if ch == "OUTPUT" else ("-s", "src")
+    match = []
+    if who:
+        try:
+            net = ipaddress.ip_network(who, strict=False)
+        except ValueError:
+            net = None
+        if net is not None:
+            if net.version != 4:
+                raise ValueError("пока поддерживается только IPv4")
+            match = [flag, str(net)]
+        else:
+            if not re.fullmatch(r"[\w.:-]{1,31}", who) or who not in fw_list()["sets"]:
+                raise ValueError("адрес не распознан и такого ipset нет (формат: 1.2.3.4 или 10.0.0.0/24)")
+            match = ["-m", "set", "--match-set", who, side]
+    spec = (["-p", proto] if proto != "all" else []) + match
+    if port:
+        spec += ["--dport", port] if "," not in port else ["-m", "multiport", "--dports", port]
+    if act == "DROP" and ch == "INPUT" and not match and hits(port, protected_ports(d.get("protect", []))) and not d.get("force"):
+        raise ValueError("так вы закроете доступ к панели или SSH для всех, подтвердите действие")
+    spec += ["-j", act]
+    if doctor.run("iptables", "-w", "5", "-C", ch, *spec)[0] == 0 or doctor.run("iptables", "-w", "5", "-C", ch, *spec[:-2], "-m", "comment", "--comment", "helper", *spec[-2:])[0] == 0:
+        raise ValueError("такое правило уже есть")
+    pos = ["-I", ch, "1"] if d.get("pos") != "end" else ["-A", ch]
+    try:
+        _ipt(*pos, *spec[:-2], "-m", "comment", "--comment", "helper", *spec[-2:])
+    except ValueError:
+        _ipt(*pos, *spec)
+    kb.note(f"Firewall: добавлено правило {ch} {act} {proto} порт {port or 'любой'} {who or 'любой адрес'}", "iptables")
+    return {"msg": "Правило добавлено" + (" в начало цепочки" if pos[0] == "-I" else " в конец цепочки") + ". После проверки нажмите «Сохранить правила»."}
+
+
+def fw_save():
+    code, text = doctor.run("iptables-save")
+    if code:
+        raise ValueError("iptables-save не сработал")
+    done = ""
+    if shutil.which("netfilter-persistent"):
+        if doctor.run("netfilter-persistent", "save")[0] == 0:
+            done = "через netfilter-persistent"
+    if not done:
+        os.makedirs(os.path.dirname(RULES_V4), exist_ok=True)
+        tmp = RULES_V4 + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+        os.replace(tmp, RULES_V4)
+        done = "в " + RULES_V4
+    notes = []
+    if "match-set" in text and not any(os.path.exists(p) for p in ("/etc/iptables/rules.ipset", "/etc/iptables/ipsets", "/etc/ipset.conf")):
+        notes.append("Внимание: в правилах есть ipset, а его содержимое нигде не сохранено; после перезагрузки загрузка правил может не пройти (поставьте ipset-persistent).")
+    if "Status: active" in doctor.run("ufw", "status")[1]:
+        notes.append("Внимание: включён ufw, он может сам перезаписать правила при перезагрузке.")
+    if not shutil.which("netfilter-persistent"):
+        notes.append("Чтобы файл применялся при загрузке, установите iptables-persistent.")
+    kb.note("Firewall: правила сохранены на диск", "iptables")
+    return {"msg": "Правила сохранены " + done + ". " + " ".join(notes)}
+
+
+# ---------- история: файлы, сеть, DNS, iptables, пользователи ----------
+SPECIAL = {"iptables", "networks", "dns", "users"}
+
+
+def extra_files():
+    dns = ["/etc/resolv.conf", "/etc/hosts", "/etc/systemd/resolved.conf"] + sorted(glob.glob("/etc/systemd/resolved.conf.d/*.conf"))
+    net = ["/etc/network/interfaces"] + sorted(glob.glob("/etc/netplan/*.yaml")) + sorted(glob.glob("/etc/network/interfaces.d/*"))
+    return dns, net
+
+
+def virtual_sources():
+    """Состояние, которого нет в файле: правила iptables, адреса и маршруты, учётные записи."""
+    out = {}
+    code, text = doctor.run("iptables-save")
+    if code == 0:
+        out["virtual_iptables"] = _norm(text)
+    parts = [doctor.run("ip", "-4", "-br", "addr")[1], doctor.run("ip", "-4", "route")[1]]
+    if parts[0]:
+        out["virtual_net"] = "\n".join(parts)
+    try:
+        out["virtual_users"] = "\n".join(f"{n}: {'; '.join(r)}" + (f"; группы: {', '.join(g)}" if g else "") for n, r, g, _, _ in ext.system_users())
+    except Exception:
+        pass
+    return out
+
+
+def sources():
+    """имя копии -> (подпись, тег для фильтра)."""
+    dns, net = extra_files()
+    m = {p.strip("/").replace("/", "_"): (p, svc) for svc, p in kb.CONFIGS.items()}
+    m.update({p.strip("/").replace("/", "_"): (p, "dns") for p in dns})
+    m.update({p.strip("/").replace("/", "_"): (p, "networks") for p in net})
+    m["virtual_iptables"] = ("iptables: правила firewall", "iptables")
+    m["virtual_net"] = ("сеть: адреса и маршруты", "networks")
+    m["virtual_users"] = ("учётные записи сервера и их права", "users")
+    return m
+
+
+def snapshot_all():
+    for p in FILES + sum(extra_files(), []):
+        if os.path.isfile(p):
+            try:
+                snapshot(p)
+            except OSError:
+                pass
+    for name, text in virtual_sources().items():
+        snapshot_data(name, text.encode())
+
+
+AUDIT_LABELS = {"user_save": "VPN: пользователь создан или пароль изменён", "user_delete": "VPN: пользователь удалён", "user_rename": "VPN: пользователь переименован",
+                "user_block": "VPN: доступ остановлен", "user_unblock": "VPN: доступ возобновлён", "limits": "VPN: изменены лимиты", "disconnect": "VPN: сеанс отключён",
+                "ocserv_restart": "VPN: перезапуск ocserv", "ocserv_reload": "VPN: конфиг ocserv перечитан", "restore": "W-oc-P: восстановление из копии"}
+
+
+def audit_events():
+    """Действия пользователей из W-oc-P (бывший «Журнал действий» панели ocserv)."""
+    rows = proxy.get_json("/ocserv", "/api/audit") or []
+    out = []
+    for r in rows:
+        if not isinstance(r, dict) or r.get("action") in ("login", "login_fail"):
+            continue
+        a = str(r.get("action", ""))
+        title = AUDIT_LABELS.get(a) or ("W-oc-P: настройка " + a[8:] if a.startswith("setting_") else "W-oc-P: " + a)
+        extra = " · ".join(x for x in (str(r.get("target") or ""), str(r.get("detail") or ""), "с " + str(r["ip"]) if r.get("ip") else "") if x)
+        out.append({"time": r.get("ts") or 0, "title": title + (": " + extra if extra else ""), "tag": "users"})
+    return out
+
+
+
 def root_main(cmd, arg=""):
     """Запускается через sudo. Всё, что пришло от веб-части, проверяется."""
     if cmd == "history":
@@ -767,6 +1541,22 @@ def root_main(cmd, arg=""):
         return [agent.sh(arg, shell=True)]
     if cmd == "agent-check":
         return [agent.check(*json.loads(arg))]
+    if cmd == "fw-list":
+        return fw_list()
+    if cmd == "fw-del":
+        return fw_del(arg)
+    if cmd == "fw-add":
+        return fw_add(arg)
+    if cmd == "fw-save":
+        return fw_save()
+    if cmd == "cert-status":
+        return cert_status_root()
+    if cmd == "cert-own":
+        return cert_own(arg)
+    if cmd == "cert-self":
+        return cert_self(arg)
+    if cmd == "cert-ocserv":
+        return cert_ocserv(arg)
     if cmd == "cert-sync":
         return [cert_sync(arg)]
     if cmd == "cert-issue":
@@ -789,9 +1579,7 @@ def root_main(cmd, arg=""):
     doctor.SERVICES[:] = [n for n in req["services"] if re.fullmatch(UNIT_RX, n)]
     cfg["domains"] = [d for d in req["domains"] if re.fullmatch(r"[\w.-]+(:\d{1,5})?", d)]
     doctor.CHECKS += (check_domains,)
-    for p in FILES:
-        if os.path.exists(p):
-            snapshot(p)
+    snapshot_all()
     fw = fw_summary()
     res = [(l, t, h, None if l == "OK" else kb.explain(t)) for l, t, h in apply_firewall(doctor.diagnose(), fw)]
     if cmd == "fix":
@@ -807,38 +1595,133 @@ def root_main(cmd, arg=""):
 ICON = "data:image/svg+xml," + urllib.parse.quote('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#4c6fff"/><path d="M36 6 14 37h15l-3 21 24-33H34z" fill="#fff"/></svg>')
 CSS = f"""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0e14"><link rel="icon" href="{ICON}"><title>Helper</title><style>
 :root{{color-scheme:dark}}*{{box-sizing:border-box}}body{{margin:auto;max-width:980px;padding:0 14px 40px;background:#0b0e14;color:#e8ebf2;font:15px/1.5 system-ui,sans-serif}}
-header{{position:sticky;top:0;background:#0b0e14f2;padding:12px 0;z-index:2}}.logo{{display:flex;align-items:center;gap:10px;font-size:22px;font-weight:700}}.logo img{{width:34px}}
-nav{{display:flex;gap:6px;margin-top:10px;overflow-x:auto}}nav a{{padding:8px 14px;border-radius:10px;color:#9aa3b8;text-decoration:none;white-space:nowrap;background:#141925}}nav a.on{{background:#4c6fff;color:#fff}}
+header{{position:sticky;top:0;background:#0b0e14f2;padding:10px 0;z-index:5;display:flex;align-items:center;gap:12px;flex-wrap:wrap}}.logo{{display:flex;align-items:center;gap:10px;font-size:22px;font-weight:700;color:inherit;text-decoration:none}}.logo img{{width:34px}}
+nav{{display:flex;gap:6px;margin:0 0 10px;padding:8px 0;overflow-x:auto;position:sticky;top:var(--hh,58px);z-index:4;background:var(--bg,#0b0e14)}}nav a{{padding:8px 14px;border-radius:10px;color:#9aa3b8;text-decoration:none;white-space:nowrap;background:#141925}}nav a.on{{background:#4c6fff;color:#fff}}
 .grid{{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));margin:12px 0}}
 .c{{background:#141925;border:1px solid #232b3d;border-radius:14px;padding:14px;overflow-wrap:anywhere;min-width:0;margin-top:12px}}.grid .c{{margin:0;display:flex;flex-direction:column;justify-content:space-between;gap:8px}}
-.E{{border-color:#ff5d6c;background:#22141b}}.B{{border-color:#4c8dff;background:#121a2b}}.W{{border-color:#c99b37}}.tag{{font-size:12px;font-weight:700}}.E .tag{{color:#ff7b87}}.W .tag{{color:#ffc857}}.O .tag{{color:#3ddc97}}
+.E{{border-color:#ff5d6c;background:#22141b}}.B{{border-color:var(--bl);background:#121a2b}}.W{{border-color:#c99b37}}.tag{{font-size:12px;font-weight:700}}.E .tag{{color:var(--rd)}}.W .tag{{color:#ffc857}}.O .tag{{color:var(--gr)}}
 .sum{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}}.sum div{{background:#141925;border-radius:14px;padding:10px;text-align:center;color:#9aa3b8}}.sum b{{display:block;font-size:26px}}
 small{{display:block;color:#8b93a7}}select,input,textarea{{width:100%;background:#0b0e14;color:inherit;border:1px solid #303849;border-radius:10px;padding:11px;margin:6px 0;font-size:16px}}
 button{{background:#4c6fff;color:#fff;border:0;border-radius:10px;padding:11px 16px;cursor:pointer;font-size:15px;width:100%}}button.off{{background:#283044}}pre{{overflow-x:auto;font-size:12px}}.login{{max-width:360px;margin:14vh auto;padding:32px 24px;text-align:center;border-radius:22px;background:linear-gradient(160deg,#1b2440,#121621 60%);box-shadow:0 20px 60px #0008}}.login img{{width:76px}}.login h1{{margin:10px 0 0;font-size:30px}}.login input{{margin:22px 0 8px;text-align:center}}
-</style><header><div class="logo"><img src="{ICON}" alt="">Helper</div></header>"""
+</style><header><a class="logo" href="/" title="На главную"><img src="{ICON}" alt="">Helper</a><!--HB--></header><script>const f=()=>document.documentElement.style.setProperty('--hh',document.querySelector('header').offsetHeight+'px');f();addEventListener('resize',f);addEventListener('load',f)</script>"""
 
-# тема как в панели ocserv
-THEME = """
-body{background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:1150px;padding:0 16px 40px}
-header{background:#0d1117f2;border-bottom:1px solid #30363d}
-.c,.sum div,nav a{background:#161b22;border:1px solid #30363d;border-radius:8px}
-nav a.on{background:#1f6feb;border-color:#1f6feb}
-.c.E{border-color:#f85149;background:#21161a}.c.W{border-color:#9e7b1f}
-input,select,textarea{background:#0d1117;border-color:#30363d;border-radius:6px}
-button{background:#238636;border:1px solid #2ea043;border-radius:6px}button.off{background:#21262d;border-color:#30363d}
-.hero{position:relative;overflow:hidden;border:1px solid #30363d;border-radius:12px;margin:16px 0;padding:28px 30px;min-height:168px;background:radial-gradient(900px 260px at 88% -30%,#1f6feb55,transparent 62%),radial-gradient(600px 240px at 8% 130%,#3fb95030,transparent 60%),#161b22}
+THEMES = {
+ "dark":     ("Тёмная",   dict(bg="#0d1117",panel="#161b22",p2="#21262d",bd="#30363d",tx="#e6edf3",mu="#8b949e",bl="#58a6ff",gr="#3fb950",rd="#f85149",yl="#d29922",ac="#1f6feb")),
+ "light":    ("Светлая",  dict(bg="#f6f8fa",panel="#ffffff",p2="#eaeef2",bd="#d0d7de",tx="#1f2328",mu="#59636e",bl="#0969da",gr="#1a7f37",rd="#cf222e",yl="#9a6700",ac="#0969da")),
+ "midnight": ("Полночь",  dict(bg="#05070d",panel="#0c111b",p2="#151c2b",bd="#1f2a3d",tx="#dbe4f5",mu="#7d8aa5",bl="#6ea8ff",gr="var(--gr)",rd="#ff6b7a",yl="#e0b04a",ac="#3b6cff")),
+ "nord":     ("Nord",     dict(bg="#2e3440",panel="#3b4252",p2="#434c5e",bd="#4c566a",tx="#eceff4",mu="#a3adc2",bl="#88c0d0",gr="#a3be8c",rd="#bf616a",yl="#ebcb8b",ac="#5e81ac")),
+ "solar":    ("Solarized",dict(bg="#002b36",panel="#073642",p2="#0b4452",bd="#17566a",tx="#eee8d5",mu="#93a1a1",bl="#4aa8e0",gr="#859900",rd="#dc322f",yl="#b58900",ac="#268bd2")),
+}
+def css(prefix="html"):
+    out=[]
+    for k,(_,v) in THEMES.items():
+        out.append('%s[data-th="%s"]{%s}' % (prefix,k,";".join("--%s:%s"%(a,b) for a,b in v.items())))
+    return "\n".join(out)
+
+THEME = ":root{" + ";".join("--%s:%s" % kv for kv in THEMES["dark"][1].items()) + "}\n" + css() + """
+:root{color-scheme:dark}
+html[data-th=light]{color-scheme:light}
+body{background:var(--bg);color:var(--tx);font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:1150px;padding:0 16px 40px}
+header{background:var(--bg);border-bottom:1px solid var(--bd)}
+small{color:var(--mu)}
+.c,.sum div,nav a{background:var(--panel);border:1px solid var(--bd);border-radius:8px}
+nav a{color:var(--mu)}.sum div{color:var(--mu)}
+nav a.on{background:var(--ac);border-color:var(--ac);color:#fff}
+nav{align-items:center}
+nav a.m{padding:10px 22px;font-size:15px;font-weight:600;color:var(--tx);border-color:var(--bd);background:linear-gradient(var(--p2),var(--panel))}
+nav a.m.on{background:var(--ac);border-color:var(--ac);color:#fff}
+nav a.s{padding:6px 11px;font-size:13px;background:transparent;border-color:transparent;color:var(--mu)}
+nav a.s.on{background:var(--p2);border-color:var(--bd);color:var(--tx)}
+nav .sep{width:1px;align-self:stretch;margin:4px 6px;background:var(--bd);flex:none}
+nav a.tm,nav a.oc{display:inline-flex;align-items:center;gap:8px;letter-spacing:-.2px}
+nav a.tm svg,nav a.oc svg{width:20px;height:20px;flex:none}
+nav a.tm{border-color:color-mix(in srgb,#2aabee 50%,var(--bd));background:linear-gradient(135deg,color-mix(in srgb,#2aabee 20%,var(--panel)),var(--panel) 70%)}
+nav a.tm span{background:linear-gradient(90deg,#5fd0ff,#2aabee);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:800}
+nav a.tm.on{background:linear-gradient(135deg,#2aabee,#1c7ed6);border-color:#2aabee;box-shadow:0 4px 16px #2aabee44}
+nav a.tm.on span{background:none;color:#fff}nav a.tm.on svg path{fill:#fff}
+nav a.oc{border-color:color-mix(in srgb,var(--bl) 45%,var(--bd))}
+nav a.oc b{font-size:inherit;font-weight:800}
+nav a.oc .bw{background:linear-gradient(90deg,#a5d6ff,#58a6ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+nav a.oc .bm{color:var(--mu);font-weight:300;padding:0 1px}
+nav a.oc .bp{background:linear-gradient(90deg,#7ee787,#3fb950);-webkit-background-clip:text;background-clip:text;color:transparent}
+html[data-th=light] nav a.oc .bw{background:linear-gradient(90deg,#0969da,#1f6feb);-webkit-background-clip:text;background-clip:text}
+html[data-th=light] nav a.oc .bp{background:linear-gradient(90deg,#2da44e,#1a7f37);-webkit-background-clip:text;background-clip:text}
+nav a.oc.on{background:var(--panel);border-color:var(--bl);box-shadow:0 0 0 1px var(--bl),0 4px 16px color-mix(in srgb,var(--bl) 30%,transparent)}
+@media(max-width:520px){nav a.m{padding:9px 14px;font-size:14px}}
+.c.E{border-color:var(--rd);background:color-mix(in srgb,var(--rd) 12%,var(--panel))}.c.W{border-color:var(--yl)}
+.c.B{border-color:var(--bl);background:color-mix(in srgb,var(--bl) 10%,var(--panel))}
+.E .tag{color:var(--rd)}.W .tag{color:var(--yl)}.O .tag{color:var(--gr)}
+input,select,textarea{background:var(--bg);color:var(--tx);border-color:var(--bd);border-radius:6px}
+button{background:color-mix(in srgb,var(--gr) 75%,#000);color:#fff;border:1px solid var(--gr);border-radius:6px}
+button.off{background:var(--p2);color:var(--tx);border-color:var(--bd)}
+button:disabled{opacity:.45;cursor:not-allowed}
+.login{background:var(--panel)}
+.hero{position:relative;overflow:hidden;border:1px solid var(--bd);border-radius:12px;margin:16px 0;padding:28px 30px;min-height:168px;background:radial-gradient(900px 260px at 88% -30%,color-mix(in srgb,var(--ac) 33%,transparent),transparent 62%),radial-gradient(600px 240px at 8% 130%,color-mix(in srgb,var(--gr) 19%,transparent),transparent 60%),var(--panel)}
 .hero>div{position:relative;z-index:1;max-width:62%}
-.hero h1{margin:0;font-size:40px;line-height:1.1;letter-spacing:-.8px;background:linear-gradient(90deg,#a5d6ff,#58a6ff 50%,#3fb950);-webkit-background-clip:text;background-clip:text;color:transparent}
-.hero p{color:#8b949e;margin:8px 0 12px;font-size:15px}.hero form{margin:14px 0 0}.hero button{width:auto}
+.hero h1{margin:0;font-size:40px;line-height:1.1;letter-spacing:-.8px;background:linear-gradient(90deg,var(--bl),var(--ac) 50%,var(--gr));-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{color:var(--mu);margin:8px 0 12px;font-size:15px}.hero form{margin:14px 0 0}.hero button{width:auto}
 .pill{display:inline-block;padding:3px 12px;border:1px solid;border-radius:20px;font-weight:600}
-.pill.O{color:#3fb950;border-color:#238636}.pill.W{color:#d29922;border-color:#9e7b1f}.pill.E{color:#f85149;border-color:#f85149}
+.pill.O{color:var(--gr);border-color:var(--gr)}.pill.W{color:var(--yl);border-color:var(--yl)}.pill.E{color:var(--rd);border-color:var(--rd)}
 .hero svg{position:absolute;right:24px;top:50%;transform:translateY(-50%);width:220px}
-.sum b{font-weight:600}.sum div:nth-child(1) b{color:#f85149}.sum div:nth-child(2) b{color:#d29922}.sum div:nth-child(3) b{color:#3fb950}
+.sum b{font-weight:600}.sum div:nth-child(1) b{color:var(--rd)}.sum div:nth-child(2) b{color:var(--yl)}.sum div:nth-child(3) b{color:var(--gr)}
 .okl{padding:0;overflow:hidden}.okl summary{padding:12px 16px;cursor:pointer;font-weight:600}
-.okl div{padding:8px 16px;border-top:1px solid #30363d}.okl div::before{content:'●';color:#3fb950;margin-right:10px}
-@media(max-width:720px){.hero{padding:20px 18px}.hero>div{max-width:100%}.hero h1{font-size:30px}.hero svg{opacity:.18;right:0}#ch1 text{font-size:18px}}
+.okl div{padding:8px 16px;border-top:1px solid var(--bd)}.okl div::before{content:'●';color:var(--gr);margin-right:10px}
+.fl{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.fl a{padding:5px 12px;border:1px solid var(--bd);border-radius:20px;color:var(--mu);text-decoration:none;background:var(--panel)}.fl a.on{background:var(--ac);border-color:var(--ac);color:#fff}
+.sws{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.sw{width:auto;display:inline-flex;gap:8px;align-items:center;background:var(--panel);color:var(--tx);border:1px solid var(--bd)}
+.sw i{width:38px;height:20px;border-radius:5px;border:1px solid #8886;background:linear-gradient(90deg,var(--s1) 0 40%,var(--s2) 40% 75%,var(--s3) 75%)}.sw.on{border-color:var(--bl);box-shadow:0 0 0 1px var(--bl)}
+.fwt{width:100%;border-collapse:collapse;font-size:13px}.fwt th{color:var(--mu);font-weight:500;text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd)}
+.fwt td{padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:top}.fwt tr.sel td{background:color-mix(in srgb,var(--ac) 18%,transparent)}
+.fwt tr.sys td{color:var(--mu)}.fwt input[type=radio]{width:auto;margin:0}.fwt .ac{color:var(--gr);font-weight:600}.fwt .dr{color:var(--rd);font-weight:600}
+.fwscroll{overflow-x:auto;margin:8px 0}.fwf{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:6px}.fwf label{display:block;color:var(--mu);font-size:12px}
+.fwtabs{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.fwtabs button{width:auto;padding:5px 12px}
+html{scroll-behavior:smooth}
+.logo:hover{opacity:.85}
+.ccs{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}.cc{font-size:12px;padding:2px 10px;border-radius:20px;border:1px solid var(--bd);text-decoration:none;color:var(--mu);background:var(--panel);white-space:nowrap}
+.cc.O{color:var(--gr);border-color:var(--gr)}.cc.W{color:var(--yl);border-color:var(--yl)}.cc.E{color:var(--rd);border-color:var(--rd)}.cc:hover{filter:brightness(1.2)}
+a.pill{text-decoration:none}a.pill:hover{filter:brightness(1.25)}
+#errs,#warns,#cert{scroll-margin-top:calc(var(--hh,58px) + 70px)}
+.ulist{display:flex;flex-direction:column;gap:8px;margin:10px 0}
+.ub{background:var(--panel);border:1px solid var(--bd);border-radius:8px}
+.ub summary{list-style:none;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 16px;font-size:15px;border-radius:8px}
+.ub summary::-webkit-details-marker{display:none}.ub summary:hover{background:var(--p2)}
+.ub summary span{color:var(--mu);font-size:12px;margin-left:auto}.ub summary::after{content:'\\203A';color:var(--mu);font-size:18px;transition:.15s}
+.ub[open]{border-color:var(--bl)}.ub[open] summary::after{transform:rotate(90deg)}.ub[open] summary{border-bottom:1px solid var(--bd);border-radius:8px 8px 0 0}.ubb{padding:4px 16px 14px}
+.cmode{display:flex;flex-wrap:wrap;gap:6px 18px;margin:10px 0}.cmode label{display:inline-flex;gap:6px;align-items:center;cursor:pointer}.cmode input{width:auto;margin:0}
+.cpart{margin:6px 0}.cl{margin:6px 0}
+@media(max-width:720px){.hero{padding:20px 18px}.hero>div{max-width:100%}.hero h1{font-size:30px}.hero svg{opacity:.25;right:8px;top:16px;transform:none;width:100px}.hero{min-height:0}.hero h1{padding-right:96px}#ch1 text{font-size:18px}}
+@media(max-width:720px){
+body{padding:0 max(10px,env(safe-area-inset-right)) 28px max(10px,env(safe-area-inset-left));font-size:15px}
+header{padding:8px 0;gap:8px}.logo{font-size:19px}.logo img{width:28px}
+nav{gap:4px;padding:6px 0;margin-bottom:8px;scrollbar-width:none}nav::-webkit-scrollbar{display:none}
+nav a.m{padding:9px 13px;font-size:14px}nav a.s{padding:8px 10px;font-size:13px}nav .sep{margin:4px 2px}
+.grid{grid-template-columns:1fr;gap:10px}.c{padding:12px;border-radius:10px}
+.sum{gap:6px}.sum div{padding:8px 4px;font-size:12px}.sum b{font-size:22px}
+.hero{padding:18px 14px;margin:10px 0}.hero h1{font-size:28px}.hero p{font-size:13px}.hero button{width:100%}
+.ccs{gap:5px}.cc{font-size:11px;padding:2px 8px;white-space:normal}
+button,select,input,textarea{min-height:44px}input[type=radio],input[type=checkbox]{min-height:0}
+.rc{padding:10px 12px}.rc b{font-size:22px}.rs{gap:8px}
+.sw{width:100%;justify-content:flex-start}.sws{flex-direction:column}
+.fl a{padding:8px 12px}
+.ub summary{padding:13px 12px}.ubb{padding:4px 12px 12px}
+.cmode{flex-direction:column;gap:10px}
+.fwf{grid-template-columns:1fr}.fwtabs button{flex:1 1 40%}
+.fwscroll{overflow:visible}.fwt thead{display:none}.fwt,.fwt tbody,.fwt tr,.fwt td{display:block;width:100%}
+.fwt tr{border:1px solid var(--bd);border-radius:8px;padding:6px 10px;margin-bottom:8px}.fwt tr[hidden]{display:none}.fwt tr.sel{border-color:var(--bl)}
+.fwt td{border:0;padding:3px 0;display:flex;justify-content:space-between;gap:12px;text-align:right;overflow-wrap:anywhere}
+.fwt td::before{color:var(--mu);text-align:left;flex:none}
+.fwt td:nth-child(1)::before{content:'Выбрать'}.fwt td:nth-child(2)::before{content:'Цепочка'}.fwt td:nth-child(3)::before{content:'№'}.fwt td:nth-child(4)::before{content:'Действие'}
+.fwt td:nth-child(5)::before{content:'Протокол'}.fwt td:nth-child(6)::before{content:'Порт'}.fwt td:nth-child(7)::before{content:'Адрес'}.fwt td:nth-child(8)::before{content:'Прочее'}
+.fwt td:empty{display:none}.fwt input[type=radio]{width:22px;height:22px}
+.pf{margin-left:-10px;width:calc(100% + 20px)!important;border-radius:0!important}
+pre{font-size:11px}
+}
 """
 CSS = CSS.replace("</style>", THEME + "</style>")
+ICON_TM = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#2aabee" d="M21.5 3.3 2.9 10.5c-1.3.5-1.2 1.2-.2 1.5l4.7 1.5 1.8 5.5c.2.6.4.8.8.8.5 0 .7-.2 1-.5l2.3-2.2 4.7 3.5c.9.5 1.5.2 1.7-.8l3.1-14.7c.3-1.2-.4-1.8-1.3-1.5zM8.6 13.2l9.6-6c.5-.3.9-.1.5.2l-7.8 7-.3 3.2z"/></svg>'
+ICON_OC = '<svg viewBox="0 0 64 64" aria-hidden="true"><path d="M32 5 55 14.5v15.5c0 14.5-9.8 24.2-23 29C18.8 54.2 9 44.5 9 30V14.5z" fill="#1f6feb"/><path d="M32 5 55 14.5v15.5c0 14.5-9.8 24.2-23 29z" fill="#79c0ff" opacity=".35"/><path d="M21.5 31.5l7.5 7.5 14.5-15.5" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+BRAND = {"/p/telemt": ("tm", ICON_TM + "<span>Telemt</span>"),
+         "/p/ocserv": ("oc", ICON_OC + '<span><b class="bw">W</b><b class="bm">-oc-</b><b class="bp">P</b></span>')}
+THEME_IDS = [*THEMES, "system"]
 
 ART = """<svg viewBox="0 0 220 140" fill="none" aria-hidden="true">
 <g stroke="#30363d" stroke-width="2" fill="#0d1117"><rect x="40" y="14" width="140" height="32" rx="8"/><rect x="40" y="54" width="140" height="32" rx="8"/><rect x="40" y="94" width="140" height="32" rx="8"/></g>
@@ -939,12 +1822,62 @@ def bot():
             time.sleep(15)
 
 
+def fw_card(token, d, err=""):
+    if not d:
+        return f'<div class="c"><b>Firewall</b><p>Не удалось прочитать iptables: {E(err)}</p></div>'
+    prot = protected_ports([os.getenv("HELPER_PORT", "4000")])
+    pol = " · ".join(f"{k}: {v}" for k, v in d["policy"].items())
+    rows = ""
+    for r in d["rules"]:
+        tgt = {"ACCEPT": ("ac", "разрешить"), "DROP": ("dr", "блокировать"), "REJECT": ("dr", "отклонить")}.get(r["target"], ("", "→ " + r["target"]))
+        who = " ".join(x for x in (("in " + r["src"]) if r["src"] else "", ("out " + r["dst"]) if r["dst"] else "", r["set"]) if x) or "любой"
+        more = " ".join(x for x in (("вх. " + r["in"]) if r["in"] else "", ("исх. " + r["out"]) if r["out"] else "", ("состояние " + r["state"]) if r["state"] else "", ("«" + r["comment"] + "»") if r["comment"] else "") if x)
+        danger = "1" if r["target"] == "ACCEPT" and r["chain"] == "INPUT" and hits(r["port"], prot) else "0"
+        pick = f'<input type="radio" name="id" value="{E(r["id"])}" data-danger="{danger}" aria-label="Выбрать правило">' if r["edit"] else "🔒"
+        rows += (f'<tr data-ch="{r["chain"]}" class="{"" if r["edit"] else "sys"}" title="{E(r["raw"])}"><td>{pick}</td><td>{r["chain"]}</td><td>{r["n"]}</td><td class="{tgt[0]}">{E(tgt[1])}</td>'
+                 f'<td>{E(r["proto"] or "любой")}</td><td>{E(r["port"] or "любой")}</td><td>{E(who)}</td><td>{E(more)}</td></tr>')
+    saved = {None: "файл сохранённых правил ещё не создан", True: "✓ сохранено, совпадает с текущими", False: "⚠ есть несохранённые изменения: после перезагрузки они пропадут"}[d["saved"]]
+    sets = "".join(f'<option value="{E(x)}">' for x in d["sets"])
+    ch = lambda k, lbl: f'<button type="button" class="off" data-f="{k}">{lbl}</button>'
+    opt = lambda items: "".join(f'<option value="{k}">{E(v)}</option>' for k, v in items)
+    warn = '<p><small>⚠ Включён ufw: правила, добавленные напрямую в iptables, ufw может сбросить. Лучше управлять ими через ufw.</small></p>' if d["ufw"] else ""
+    return (f'<div class="c" id="fwc"><b>Firewall (IPv4, iptables)</b><small>Политики: {E(pol)}. Выберите правило и нажмите «Удалить». 🔒 — служебные переходы, их менять нельзя.</small>{warn}'
+            f'<div class="fwtabs">{ch("", "Все")}{ch("INPUT", "INPUT входящие")}{ch("FORWARD", "FORWARD проходящие")}{ch("OUTPUT", "OUTPUT исходящие")}</div>'
+            f'<form method="post" action="/fw/del" id="fwdel">{token}<input type="hidden" name="force" value="0">'
+            f'<div class="fwscroll"><table class="fwt"><thead><tr><th></th><th>Цепочка</th><th>№</th><th>Действие</th><th>Протокол</th><th>Порт</th><th>Адрес</th><th>Прочее</th></tr></thead><tbody>{rows}</tbody></table></div>'
+            f'<button id="fwb" disabled>Удалить выбранное правило</button></form>'
+            f'<details style="margin-top:12px"><summary><b>Добавить правило</b></summary><form method="post" action="/fw/add">{token}<datalist id="fwsets">{sets}</datalist>'
+            f'<div class="fwf"><div><label>Тип (цепочка)</label><select name="chain">{opt([("INPUT", "INPUT: входящие"), ("FORWARD", "FORWARD: проходящие"), ("OUTPUT", "OUTPUT: исходящие")])}</select></div>'
+            f'<div><label>Протокол</label><select name="proto">{opt([("tcp", "tcp"), ("udp", "udp"), ("all", "любой (без порта)")])}</select></div>'
+            f'<div><label>Порт</label><input name="port" placeholder="443 или 80,443 или 1000:2000"></div>'
+            f'<div><label>IP, сеть или ipset</label><input name="src" list="fwsets" placeholder="1.2.3.4, 10.0.0.0/24 или имя ipset"></div>'
+            f'<div><label>Действие</label><select name="action">{opt([("ACCEPT", "ACCEPT: разрешить"), ("DROP", "DROP: блокировать")])}</select></div>'
+            f'<div><label>Позиция</label><select name="pos">{opt([("top", "в начало"), ("end", "в конец")])}</select></div></div>'
+            f'<p><label><input type="checkbox" name="force" value="1" style="width:auto"> Подтверждаю риск, если правило затрагивает доступ к панели или SSH</label></p>'
+            f'<button>Добавить правило</button><small>Для OUTPUT адрес считается адресом назначения. Правило действует сразу, но до сохранения пропадёт после перезагрузки.</small></form></details>'
+            f'<form method="post" action="/fw/save" style="margin-top:12px">{token}<button class="off">Сохранить правила на диск</button><small>{E(saved)}</small></form></div>'
+            '<script>(()=>{const c=document.getElementById("fwc"),b=document.getElementById("fwb"),f=document.getElementById("fwdel");'
+            'c.addEventListener("change",e=>{if(e.target.name!="id")return;b.disabled=false;c.querySelectorAll("tr").forEach(t=>t.classList.remove("sel"));e.target.closest("tr").classList.add("sel")});'
+            'c.querySelectorAll("[data-f]").forEach(x=>x.onclick=()=>{c.querySelectorAll("tbody tr").forEach(t=>t.hidden=!!x.dataset.f&&t.dataset.ch!=x.dataset.f)});'
+            'f.onsubmit=()=>{const r=f.querySelector("input[name=id]:checked");if(!r)return false;const d=r.dataset.danger=="1";'
+            'if(!confirm(d?"Это правило открывает доступ к панели или SSH. После удаления вы можете потерять доступ к серверу. Удалить?":"Удалить выбранное правило?"))return false;f.force.value=d?"1":"0"}})()</script>')
+
+
 TLS = []
 
 
 class H(BaseHTTPRequestHandler):
     def reply(self, body="", code=200, headers=(), page=True):
-        data = ((CSS if page else "") + body).encode()
+        th = cfg.get("theme") if cfg.get("theme") in THEME_IDS else "dark"
+        head = CSS.replace('<html lang="ru">', f'<html lang="ru" data-th="{"dark" if th == "system" else th}">').replace(
+            '<meta charset="utf-8">', '<meta charset="utf-8"><script>try{var t=%s,r=t;if(r=="system")r=matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";document.documentElement.setAttribute("data-th",r);localStorage.setItem("helper_th",t);localStorage.setItem("ocw_th",r)}catch(e){}</script>' % json.dumps(th), 1)
+        if page:
+            try:
+                head = head.replace("<!--HB-->", "")
+            except Exception as e:
+                print("chips:", e, flush=True)
+                head = head.replace("<!--HB-->", "")
+        data = ((head if page else "") + body).encode()
         self.send_response(code)
         for k, v in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))), ("X-Frame-Options", "DENY"),
                      ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store"), *headers):
@@ -957,6 +1890,41 @@ class H(BaseHTTPRequestHandler):
         s = sessions.get(m[1]) if m else None
         return s if s and s[1] > time.time() else None
 
+    def gate(self):
+        """Панели /telemt/ и /ocserv/ через прокси; только с сессией Helper."""
+        m = proxy.match(self.path)
+        if not m:
+            return False
+        try:
+            if not self.session():
+                if self.command in ("GET", "HEAD"):
+                    self.reply("", 303, (("Location", "/"),), page=False)
+                else:
+                    self.reply("Нужен вход в Helper", 401)
+                return True
+            if m[1] == "" and self.command in ("GET", "HEAD"):
+                self.reply("", 308, (("Location", m[0] + "/"),), page=False)
+                return True
+            n = self.headers.get("Content-Length", "")
+            size = int(n) if n.isdigit() else 0
+            if size > proxy.MAX_BODY:
+                self.reply("Слишком большой запрос", 413)
+                return True
+            body = self.rfile.read(size) if size else (b"" if self.command in ("POST", "PUT", "PATCH") else None)
+            proxy.forward(self, m[0], m[1], body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            print("proxy:", repr(e), flush=True)
+            self.close_connection = True
+        return True
+
+    def _other(self):
+        if not self.gate():
+            self.reply("Не найдено", 404)
+
+    do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _other
+
     def do_GET(self):
         try:
             self._get()
@@ -967,6 +1935,8 @@ class H(BaseHTTPRequestHandler):
             self.reply('<div class="c E">Ошибка сервера. Подробности в журнале: journalctl -u helper</div><a href="/">Назад</a>', 500)
 
     def _get(self):
+        if self.gate():
+            return
         if hmac.compare_digest(self.path.encode(), ("/ping/" + cfg["ping"]).encode()):
             with lock:
                 cfg["last_ping"], cfg["seen"] = time.time(), True
@@ -984,21 +1954,54 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return self.wfile.write(data)
-        if self.path not in ("/", "/settings", "/logs", "/logs/run", "/history"):
+        self.path, _, qs = self.path.partition("?")
+        query = urllib.parse.parse_qs(qs)
+        if self.path not in ("/", "/settings", "/logs", "/logs/run", "/history", "/p/telemt", "/p/ocserv"):
             return self.reply("Не найдено", 404)
         token = f'<input type="hidden" name="csrf" value="{s[0]}">'
         form = lambda action, inner: f'<form method="post" action="{action}">{token}{inner}</form>'
-        tabs = (("/", "Статус"), ("/settings", "Настройки"), ("/logs", "Журналы"), ("/history", "История"))
-        body = "<nav>" + "".join(f'<a href="{u}" class="{"on" if u == self.path.removesuffix("/run") else ""}">{t}</a>' for u, t in tabs) + "</nav>"
+        main_tabs = (("/", "Статус"),) + tuple(t for t in (("/p/telemt", "Telemt"), ("/p/ocserv", "W-oc-P")) if proxy.status(t[0][2:]) != "absent")
+        side_tabs = (("/settings", "Настройки"), ("/logs", "Журналы"), ("/history", "История"))
+        here = self.path.removesuffix("/run")
+        link = lambda u, t, k: f'<a href="{u}" class="{k}{" " + BRAND[u][0] if u in BRAND else ""}{" on" if u == here else ""}">{BRAND[u][1] if u in BRAND else t}</a>'
+        body = "<nav>" + "".join(link(u, t, "m") for u, t in main_tabs) + '<i class="sep"></i>' + "".join(link(u, t, "s") for u, t in side_tabs) + "</nav>"
         if state.get("msg"):
             body += f'<div class="c">{E(state.pop("msg"))}</div>'
         if self.path == "/settings":
+            cur = cfg.get("theme") if cfg.get("theme") in THEME_IDS else "dark"
+            sw = "".join(f'<button name="t" value="{k}" class="sw{" on" if k == cur else ""}" style="--s1:{v["bg"]};--s2:{v["panel"]};--s3:{v["bl"]}"><i></i>{E(lbl)}</button>' for k, (lbl, v) in THEMES.items())
+            sw += f'<button name="t" value="system" class="sw{" on" if cur == "system" else ""}" style="--s1:#0d1117;--s2:#ffffff;--s3:#58a6ff"><i></i>Как в системе</button>'
+            body += form("/theme", f'<div class="c"><b>Оформление</b><small>Тема применяется ко всем вкладкам: Helper, Telemt и W-oc-P</small><div class="sws">{sw}</div></div>')
             body += form("/save", f'<div class="c"><b>Домены для проверки HTTPS</b><small>По одному в строке, можно с портом</small><textarea name="d" rows="4">{E(chr(10).join(cfg["domains"]))}</textarea></div>'
                          f'<div class="c"><b>Уведомления в Telegram</b><small>Имя сервера в сообщениях. Список команд бота: /help</small><input name="name" value="{E(cfg["name"])}"><input type="password" name="token" placeholder="Токен бота (пусто = не менять)"><input name="chat" placeholder="chat_id" value="{E(cfg["chat"])}"></div>'
                          f'<div class="c"><b>ИИ-разбор ошибок (API)</b><small>OpenAI-совместимый API. Адрес вида https://сервис/v1. Пустой адрес выключает и удаляет ключ.</small><input name="ai_url" placeholder="Адрес API (https://…)" value="{E(cfg["ai_url"])}"><input type="password" name="ai_key" placeholder="Ключ API (пусто = не менять)"><input name="ai_model" placeholder="Название модели" value="{E(cfg["ai_model"])}"></div><p><button>Сохранить и отправить тест</button></p>')
-            kind, cdom, cend = cert_info()
+            cert_refresh(True)
+            kind, cdom, _ = cert_info()
+            mode = cfg.get("cert_mode") or ("le" if kind == "Let's Encrypt" else "self")
+            own = cfg.get("cert_src") or {}
             dom = cfg.get("domain") or os.getenv("HELPER_DOMAIN", "") or ("" if cdom == "helper" else cdom)
-            body += form("/cert", f'<div class="c"><b>Сертификат</b><small>Сейчас: {E(kind)} ({E(cdom)}), до {E(cend)}</small><input name="domain" placeholder="Домен" value="{E(dom)}" required><input name="email" type="email" placeholder="Email" required><button>Получить Let\'s Encrypt</button><small>Нужен свободный и открытый порт 80</small></div>')
+            ck = {m: " checked" if m == mode else "" for m in ("le", "own", "self")}
+            oc_present = bool(CERT_CACHE["oc"])
+            oc_ck = " checked" if (cfg.get("cert_oc", oc_present and mode != "self")) and oc_present else ""
+            def cline(label, c):
+                if not c:
+                    return ""
+                if c.get("error"):
+                    return f'<div class="cl"><b>{E(label)}:</b> <span class="tag" style="color:var(--rd)">{E(c["error"])}</span> <small>{E(c["path"])}</small></div>'
+                d = c["days"]
+                st = ("E", "истёк") if d is None or d < 0 else ("W", f"{d} дн.") if d < 14 else ("O", f"{d} дн.")
+                names = ", ".join(c["domains"]) or c["cn"]
+                return f'<div class="cl"><b>{E(label)}:</b> <span class="tag {st[0]}">{E(st[1])}</span> {E(c["kind"])} · {E(names)} · до {E(c["end"])}<small>{E(c["path"])}</small></div>'
+            lines = cline("Helper (Telemt и OCserv открываются через него)", CERT_CACHE["helper"]) + "".join(cline("VPN ocserv", c) for c in CERT_CACHE["oc"] or [])
+            hostdef = dom or (doctor.run("hostname", "-I")[1].split() or [""])[0]
+            body += form("/cert", f'''<div class="c" id="cert"><b>Сертификат HTTPS для всего, что смотрит наружу</b><small>Выберите, откуда взять сертификат. Telemt и OCserv-панель работают на 127.0.0.1 и отдаются через Helper, поэтому их отдельные сертификаты не нужны.</small>{lines}
+<div class="cmode"><label><input type="radio" name="mode" value="le"{ck["le"]}> Let's Encrypt</label><label><input type="radio" name="mode" value="own"{ck["own"]}> Свой сертификат (путь к файлам)</label><label><input type="radio" name="mode" value="self"{ck["self"]}> Самоподписанный</label></div>
+<div class="cpart" data-m="le"><input name="domain" placeholder="Домен" value="{E(dom)}"><input name="email" type="email" placeholder="Email для Let's Encrypt"><small>Нужен свободный и открытый порт 80. Продление подхватывается автоматически.</small></div>
+<div class="cpart" data-m="own"><input name="cert_path" placeholder="Путь к сертификату, например /etc/ssl/site/fullchain.pem" value="{E(own.get("cert", "") if mode == "own" else "")}"><input name="key_path" placeholder="Путь к ключу, например /etc/ssl/site/privkey.pem" value="{E(own.get("key", "") if mode == "own" else "")}"><small>Файлы PEM, ключ без пароля. Helper копирует их к себе и раз в 5 минут проверяет, не обновились ли.</small></div>
+<div class="cpart" data-m="self"><input name="host" placeholder="Домен или IP" value="{E(hostdef)}"><small>Браузеры и клиенты будут предупреждать о недоверенном сертификате.</small></div>
+<p><label><input type="checkbox" name="oc" value="1"{oc_ck} style="width:auto"> Подключить этот же сертификат к VPN (ocserv)</label><small id="ocwarn">Меняет server-cert и server-key в ocserv.conf, перед этим сохраняется копия конфига. Самоподписанный сертификат VPN-клиенты могут не принять.</small></p>
+<button>Применить сертификат</button></div>''')
+            body += """<script>(()=>{const f=document.querySelector('form[action="/cert"]'),show=()=>{const m=f.querySelector('input[name=mode]:checked').value;f.querySelectorAll('.cpart').forEach(x=>x.hidden=x.dataset.m!=m);if(m=='self')f.querySelector('input[name=oc]').checked=false};f.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=show);show()})()</script>"""
             body += f'<div class="c"><b>Агент в РФ</b><small>Строка для /etc/cron.d/helper (в формате с полем root), замените домены и адрес</small><pre>*/5 * * * * root curl -skfm15 -o /dev/null https://ДОМЕН_ПРОКСИ/ &amp;&amp; curl -skfm15 -o /dev/null https://{E(cfg.get("domain") or os.getenv("HELPER_DOMAIN") or "IP_СЕРВЕРА")}:{os.getenv("HELPER_PORT", "4000")}/ping/{cfg["ping"]}</pre></div>'
             body += '<h3>Службы</h3><p>Нажмите кнопку на службе, чтобы включить или выключить мониторинг.</p><div class="grid">'
             for n in service_names():
@@ -1007,9 +2010,14 @@ class H(BaseHTTPRequestHandler):
                 body += (f'<div class="c {"O" if active == "active" else "W"}"><div><b>{E(n)}</b><div class="tag">● {"работает" if active == "active" else "не запущена"}</div></div>'
                          + form("/toggle", f'<input type="hidden" name="n" value="{E(n)}"><button class="{"" if on else "off"}">{"✓ Отслеживается" if on else "+ Отслеживать"}</button>') + "</div>")
             body += "</div>"
-            body += "<h3>Пользователи сервера и их права</h3>"
+            body += """<script>document.querySelectorAll('form[action="/toggle"]').forEach(f=>f.addEventListener('submit',async e=>{e.preventDefault();const b=f.querySelector('button');if(b.dataset.busy)return;const on=b.classList.contains('off');b.classList.toggle('off',!on);b.textContent=on?'✓ Отслеживается':'+ Отслеживать';b.dataset.busy=1;try{const r=await fetch('/toggle',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','X-Ajax':'1'},body:new URLSearchParams(new FormData(f))});if(!r.ok)throw 0}catch(x){b.classList.toggle('off',on);b.textContent=on?'+ Отслеживать':'✓ Отслеживается';alert('Не удалось сохранить, попробуйте ещё раз')}delete b.dataset.busy}))</script>"""
+            body += '<h3>Пользователи сервера и их права</h3><small>Нажмите на пользователя: покажу, что ему разрешено и какие службы под ним работают.</small><div class="ulist">'
             for n, r, g, sv, about in root("users")["system"]:
-                body += f'<div class="c"><b>{E(n)}</b><p>{E(about)}</p><small>{E("; ".join(r))}' + (f"<br>Группы: {E(', '.join(g))}" if g else "") + f"<br>Службы: {E(', '.join(sv) or 'не используется службами')}</small></div>"
+                cnt = f"служб: {len(sv)}" if sv else "службами не используется"
+                body += (f'<details class="ub"><summary><b>{E(n)}</b><span>{E(cnt)}</span></summary><div class="ubb"><p>{E(about)}</p><small>{E("; ".join(r))}'
+                         + (f"<br>Группы: {E(', '.join(g))}" if g else "") + f"<br>Службы: {E(', '.join(sv) or 'не используется службами')}</small></div></details>")
+            body += "</div>"
+            body += """<script>document.querySelectorAll('.ub').forEach(d=>d.addEventListener('toggle',()=>{if(d.open)document.querySelectorAll('.ub[open]').forEach(o=>{if(o!==d)o.open=false})}))</script>"""
         elif self.path in ("/logs", "/logs/run"):
             body += '<p><a href="/logs/run"><button>Найти ошибки за сутки</button></a></p><small>🔴 не работает · 🟡 нужно внимание · 🔵 информация</small>'
             if self.path == "/logs/run":
@@ -1023,38 +2031,61 @@ class H(BaseHTTPRequestHandler):
                              f'<p><b>Что это значит:</b> {E(g.get("what") or g["title"])}</p><p><b>Что делать:</b> {E(g.get("todo") or "Выберите вариант ниже.")}</p><p>{E(g.get("note", ""))}</p><small>Оригинал сообщения:</small><pre>{E(g["sample"])}</pre>'
                              + (option_cards(g["options"], form) or "<small>Автоматического решения нет, действий обычно не требуется или нужна ручная проверка.</small>") + ai_button(g["sample"], g["unit"], form) + "</details>")
         elif self.path == "/history":
-            log = root("log")
+            f = (query.get("f") or [""])[0]
+            tags = [("", "Все")] + [(n, n) for n in cfg["services"]] + [("iptables", "iptables"), ("networks", "networks"), ("dns", "dns"), ("users", "Пользователи")]
+            body += '<div class="fl">' + "".join(f'<a href="/history{"?f=" + urllib.parse.quote(t) if t else ""}" class="{"on" if t == f else ""}">{E(l)}</a>' for t, l in tags) + "</div>"
+            ok = lambda tag, title: not f or (tag == f if f in SPECIAL else (tag == f or f in title))
+            acts = [r for r in root("log") if ok(r.get("tag", ""), r["title"])]
+            if f in ("", "users"):
+                acts += audit_events()
+            acts.sort(key=lambda r: -float(r["time"] or 0))
             body += "<h3>Изменения через панель</h3>"
-            if not log:
-                body += '<div class="c">Через панель пока ничего не меняли.</div>'
-            for r in log:
-                body += f'<div class="c"><b>{E(r["title"])}</b><small>{time.strftime("%d.%m %H:%M", time.localtime(r["time"]))}</small></div>'
+            if not acts:
+                body += '<div class="c">Подходящих записей пока нет.</div>'
+            for r in acts[:150]:
+                body += f'<div class="c"><b>{E(r["title"])}</b><small>{time.strftime("%d.%m %H:%M", time.localtime(float(r["time"] or 0)))}</small></div>'
             files = root("history")
-            body += "<h3>Изменения в файлах настроек</h3><small>Включая ручные. Время — когда панель заметила изменение.</small>"
-            changes = [x for x in files if x["diff"] is not None]
+            body += "<h3>Изменения в файлах настроек и состоянии системы</h3><small>Включая ручные. Время — когда панель заметила изменение.</small>"
+            changes = [x for x in files if x["diff"] is not None and ok(x.get("tag", ""), x["path"])]
             if not changes:
-                body += '<div class="c">С момента первой копии файлы не менялись.</div>'
+                body += '<div class="c">Изменений не было.</div>'
             for x in changes:
-                rows = "".join(f'<div style="color:{"#3ddc97" if l[0] == "+" else "#ff7b87"}">{"Добавлено" if l[0] == "+" else "Удалено"}: {E(l[1:])}</div>' for l in x["diff"]) or "Изменились только скрытые значения (пароли, секреты)."
+                rows = "".join(f'<div style="color:{"var(--gr)" if l[0] == "+" else "var(--rd)"}">{"Добавлено" if l[0] == "+" else "Удалено"}: {E(l[1:])}</div>' for l in x["diff"]) or "Изменились только скрытые значения (пароли, секреты)."
                 body += f'<details class="c"><summary><b>{E(x["path"])}</b><small>{x["at"]}</small></summary>{rows}</details>'
-            firsts = [x for x in files if x["diff"] is None]
+            firsts = [x for x in files if x["diff"] is None and ok(x.get("tag", ""), x["path"])]
             if firsts:
-                body += '<details class="c"><summary>Исходные копии файлов</summary>' + "".join(f'<div>{E(x["path"])}<small>сохранён {x["at"]}</small></div>' for x in firsts) + "</details>"
+                body += '<details class="c"><summary>Исходные копии</summary>' + "".join(f'<div>{E(x["path"])}<small>сохранён {x["at"]}</small></div>' for x in firsts) + "</details>"
+        elif self.path in ("/p/telemt", "/p/ocserv"):
+            pre = "/" + self.path.rsplit("/", 1)[1]
+            st = proxy.status(pre)
+            if st != "ok":
+                body += proxy.stub(pre, st)
+            else:
+                sync = """<script>addEventListener('message',e=>{if(e.origin!==location.origin||!e.data||!e.data.helperTheme)return;const m=e.data.helperTheme,h=document.documentElement,c=h.getAttribute('data-th');if((c=='light'?'light':'dark')===m)return;h.setAttribute('data-th',m);try{localStorage.setItem('helper_th',m);localStorage.setItem('ocw_th',m)}catch(x){}fetch('/theme',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','X-Ajax':'1'},body:new URLSearchParams({csrf:'CSRF',t:m})})})</script>""".replace("CSRF", s[0])
+                body += (sync + f'<style>body{{max-width:none}}</style><iframe class="pf" src="{pre}/" style="width:100%;height:calc(100vh - var(--hh,58px) - 70px);min-height:480px;'
+                         f'border:0;border-radius:12px;margin-top:12px;background:var(--bg)" allow="clipboard-write"></iframe>'
+                         f'<small><a href="{pre}/" target="_blank">Открыть в отдельной вкладке</a></small>')
         else:
             kinds = ("ОШИБКА", "ВНИМАНИЕ", "OK")
             errors, warns = (sum(r[0] == k for r in state["res"]) for k in kinds[:2])
             pill, verdict = ("W", "Идёт первая проверка…") if not state["res"] else ("E", f"Ошибок: {errors}") if errors else ("W", f"Требуют внимания: {warns}") if warns else ("O", "Всё в порядке")
-            body += (f'<section class="hero"><div><h1>Helper</h1><p>{E(cfg["name"])} · проверено {state["at"]}</p><span class="pill {pill}">{verdict}</span>'
-                     + form("/check", "<button>Проверить сейчас</button>") + f'</div>{ART}</section>')
+            href = "#errs" if errors else "#warns" if warns else ""
+            pilltag = f'<a class="pill {pill}" href="{href}" title="Показать, что именно">{verdict}</a>' if href else f'<span class="pill {pill}">{verdict}</span>'
+            body += (f'<section class="hero"><div><h1>Helper</h1><p>{E(cfg["name"])} · проверено {state["at"]}</p>{pilltag}'
+                     + form("/check", "<button>Проверить сейчас</button>") + cert_chips() + f'</div>{ART}</section>')
             body += '<div class="sum">' + "".join(f'<div><b>{sum(r[0] == k for r in state["res"])}</b>{t}</div>' for k, t in zip(kinds, ("ошибок", "внимание", "в норме"))) + "</div>"
             body += ext.resources() + '<div class="grid">'
-            fine = []
+            fine, anch = [], set()
             for level, text, hint, d in sorted(state["res"], key=lambda r: kinds.index(r[0])):
                 mark = dict(zip(kinds, (("E", "✖ Ошибка"), ("W", "▲ Внимание"), ("O", "● Норма"))))[level]
                 if level == "OK" and not d:
                     fine.append(f'<div>{E(text)}</div>')
                     continue
-                card = f'<div class="c {mark[0]}"><div><div class="tag">{mark[1]}</div>'
+                ida = ""
+                if level != "OK" and level not in anch:
+                    anch.add(level)
+                    ida = ' id="errs"' if level == "ОШИБКА" else ' id="warns"'
+                card = f'<div{ida} class="c {mark[0]}"><div><div class="tag">{mark[1]}</div>'
                 if not d:
                     body += card + f'{E(text)}<small>{E(hint or "")}</small></div></div>'
                     continue
@@ -1066,12 +2097,18 @@ class H(BaseHTTPRequestHandler):
             body += "</div>"
             if fine:
                 body += f'<details class="c okl"><summary>В норме: {len(fine)}</summary>{"".join(fine)}</details>'
+            try:
+                body += fw_card(token, root("fw-list"))
+            except Exception as e:
+                body += fw_card(token, None, str(e))
             fw = state.get("fw")
             if fw:
-                body += f'<div class="c"><b>Firewall (IPv4)</b><p>{E(fw[0])}</p>' + "".join(f"<div>• {E(x)}</div>" for x in fw[1:]) + "<small>Упрощённая сводка правил на сервере. Firewall хостера здесь не виден.</small></div>"
+                body += f'<details class="c"><summary><b>Сводка firewall простыми словами</b></summary><p>{E(fw[0])}</p>' + "".join(f"<div>• {E(x)}</div>" for x in fw[1:]) + "<small>Упрощённая сводка. Firewall хостера здесь не виден.</small></details>"
         self.reply(body)
 
     def do_POST(self):
+        if self.gate():
+            return
         cl = self.headers.get("Content-Length", "")
         size = min(int(cl), 20000) if cl.isdigit() else 0
         q = urllib.parse.parse_qs(self.rfile.read(size).decode())
@@ -1096,13 +2133,22 @@ class H(BaseHTTPRequestHandler):
                 if len(fails) > 1000:
                     fails.clear()
                 fails[ip] = (n, time.time() + 60 if n >= 5 else 0)
+            print(f"helper: login failed ip={ip} attempt={n}", file=sys.stderr, flush=True)  # в journald, для fail2ban
             time.sleep(1)
             return back()
         s = self.session()
         if not s or not hmac.compare_digest(get("csrf"), s[0]):
-            return self.reply("Нет доступа", 403)
+            return self.reply("Нет доступа: сессия устарела или истекла, обновите страницу и войдите заново", 403)
+        if self.path == "/toggle" and self.headers.get("X-Ajax"):  # из настроек: без полной проверки, она пойдёт в фоне
+            n = get("n")
+            if n in service_names():
+                with lock:
+                    cfg["services"] = [x for x in cfg["services"] if x != n] if n in cfg["services"] else cfg["services"] + [n]
+                    save()
+                refresh_soon()
+            return self.reply("ok", page=False)
         if self.path in ("/ai", "/ai/send"):  # вне общего lock: ответ ИИ может идти долго
-            link = '<p><a href="/" style="color:#4c8dff">← К статусу</a></p>'
+            link = '<p><a href="/" style="color:var(--bl)">← К статусу</a></p>'
             try:
                 if self.path == "/ai":
                     log = root("context", get("u")) if get("u") else ""
@@ -1113,16 +2159,58 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(f'<div class="c B"><b>Разбор ИИ</b><div style="white-space:pre-wrap">{E(answer)}</div><small>ИИ может ошибаться. Проверьте команды перед запуском. Сама панель по этому ответу ничего не меняет.</small></div>' + link)
             except Exception as e:
                 return self.reply(f'<div class="c E">Не получилось: {E(str(e))}</div>' + link)
+        if self.path == "/theme":
+            if get("t") in THEME_IDS:
+                with lock:
+                    cfg["theme"] = get("t")
+                    save()
+                proxy.THEME["id"] = cfg["theme"]
+            if self.headers.get("X-Ajax"):
+                return self.reply("ok", page=False)
+            return back(to="/settings")
+        if self.path in ("/fw/del", "/fw/add", "/fw/save"):
+            try:
+                keep = {"chain", "proto", "port", "src", "action", "pos", "id"}
+                arg = json.dumps({**{k: get(k).strip() for k in keep}, "force": get("force") == "1", "protect": [os.getenv("HELPER_PORT", "4000")]})
+                state["msg"] = root({"/fw/del": "fw-del", "/fw/add": "fw-add", "/fw/save": "fw-save"}[self.path], arg)["msg"]
+                refresh_soon()
+            except Exception as e:
+                state["msg"] = f"Не получилось: {e}"
+            return back()
         if self.path == "/cert":
             try:
-                dom = get("domain").strip().lower()
-                root("cert-issue", json.dumps([dom, get("email").strip()]))
+                mode, port = get("mode") or "le", os.getenv("HELPER_PORT", "4000")
+                if mode == "le":
+                    dom = get("domain").strip().lower()
+                    root("cert-issue", json.dumps([dom, get("email").strip()]))
+                    src = {"cert": f"/etc/letsencrypt/live/{dom}/fullchain.pem", "key": f"/etc/letsencrypt/live/{dom}/privkey.pem"}
+                    extra = {"domain": dom}
+                elif mode == "own":
+                    r = root("cert-own", json.dumps({"cert": get("cert_path").strip(), "key": get("key_path").strip()}))
+                    src, extra = {"cert": r["cert"], "key": r["key"]}, {"cert_mt": r["mt"]}
+                elif mode == "self":
+                    host = get("host").strip().lower()
+                    r = root("cert-self", json.dumps({"host": host}))
+                    src, extra = {"cert": r["cert"], "key": r["key"]}, ({"domain": host} if re.fullmatch(DOMAIN_RX, host) else {})
+                else:
+                    raise ValueError("неизвестный способ")
                 for ctx in TLS:
                     ctx.load_cert_chain(BASE + "/cert.pem", BASE + "/key.pem")
+                note = ""
+                if get("oc") == "1":
+                    try:
+                        note = " ocserv: " + root("cert-ocserv", json.dumps(src))["msg"]
+                    except Exception as e:
+                        note = f" ocserv не изменён: {e}"
+                    else:
+                        extra["cert_oc"] = True
+                else:
+                    extra["cert_oc"] = False
                 with lock:
-                    cfg["domain"] = dom
+                    cfg.update(cert_mode=mode, cert_src=src, **extra)
                     save()
-                state["msg"] = f"Сертификат подключён: https://{dom}:{os.getenv('HELPER_PORT', '4000')}"
+                cert_refresh(True)
+                state["msg"] = f"Сертификат Helper обновлён: https://{cfg.get('domain') or 'IP_СЕРВЕРА'}:{port}.{note}"
             except Exception as e:
                 state["msg"] = f"Не получилось: {e}"
             return back(to="/settings")
@@ -1149,7 +2237,7 @@ class H(BaseHTTPRequestHandler):
                 elif self.path == "/fix":
                     root("fix", get("id"))
                     state["msg"] = "Действие выполнено. Ниже свежая проверка."
-                refresh()
+            refresh()
         except Exception as e:
             return self.reply(f'<div class="c E">Не получилось: {E(str(e))}</div><a href="/">Назад</a>')
         back(to={"/toggle": "/settings", "/save": "/settings"}.get(self.path, "/"))
@@ -1175,6 +2263,7 @@ if __name__ == "__main__":
         cfg["hash"] = pw_hash(p)
         save()
         sys.exit()
+    proxy.THEME["id"] = cfg.get("theme", "dark")
     if not cfg.get("ping"):
         cfg["ping"] = secrets.token_urlsafe(24)
         save()
@@ -1238,28 +2327,28 @@ def live(since=0):
 
 PANEL = """<style>
 .rs{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:12px 0}
-.rc{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px 16px;min-width:0}
-.rc small{color:#8b949e;display:block}.rc b{font-size:26px;font-weight:600}
-.bar{height:6px;background:#21262d;border-radius:3px;margin-top:4px;overflow:hidden}
-.bar i{display:block;height:100%;width:0;background:#58a6ff}.bar.w1 i{background:#d29922}.bar.w2 i{background:#f85149}
+.rc{background:var(--panel);border:1px solid var(--bd);border-radius:8px;padding:14px 16px;min-width:0}
+.rc small{color:var(--mu);display:block}.rc b{font-size:26px;font-weight:600}
+.bar{height:6px;background:var(--p2);border-radius:3px;margin-top:4px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--bl)}.bar.w1 i{background:var(--yl)}.bar.w2 i{background:var(--rd)}
 </style>
 <div class="rs">
 <div class="rc"><small>Процессор</small><b id="k1">–</b><div class="bar"><i id="kb1"></i></div><small id="ks1"></small></div>
 <div class="rc"><small>Память</small><b id="k2">–</b><div class="bar"><i id="kb2"></i></div><small id="ks2"></small></div>
 <div class="rc"><small>Диск</small><b id="k3">–</b><div class="bar"><i id="kb3"></i></div><small id="ks3"></small></div>
 </div>
-<div class="rc"><small>Нагрузка сервера, 1 час · <span style="color:#58a6ff">● процессор</span> <span style="color:#d29922">● память</span></small>
+<div class="rc"><small>Нагрузка сервера, 1 час · <span style="color:var(--bl)">● процессор</span> <span style="color:var(--yl)">● память</span></small>
 <svg id="ch1" viewBox="0 0 900 170" width="100%"></svg><small id="upt"></small></div>
 <script>
 (()=>{const $=i=>document.getElementById(i),gb=b=>(b/1073741824).toFixed(1),pc=(a,b)=>b?Math.round(100*a/b):0;
 let H=[];
-function node(t,a,text){const e=document.createElementNS('http://www.w3.org/2000/svg',t);for(const k in a)e.setAttribute(k,a[k]);if(text)e.textContent=text;return e}
+function node(t,a,text){const e=document.createElementNS('http://www.w3.org/2000/svg',t);for(const k in a){const v=String(a[k]);if(v.startsWith('var('))e.style.setProperty(k,v);else e.setAttribute(k,v)}if(text)e.textContent=text;return e}
 function gauge(i,p,sub){$('k'+i).textContent=p+'%';$('ks'+i).textContent=sub;const b=$('kb'+i);b.style.width=p+'%';b.parentNode.className='bar'+(p>=90?' w2':p>=75?' w1':'')}
 function chart(){const s=$('ch1');s.replaceChildren();if(H.length<2)return;
  const t0=H[0][0],dt=H[H.length-1][0]-t0||1,x=t=>44+(t-t0)/dt*850,y=v=>10+(100-v)*1.4;
- for(const v of [0,50,100])s.append(node('line',{x1:44,x2:894,y1:y(v),y2:y(v),stroke:'#30363d'}),node('text',{x:36,y:y(v)+4,fill:'#8b949e','font-size':12,'text-anchor':'end'},v+'%'));
- for(const [i,c] of [[1,'#58a6ff'],[2,'#d29922']])s.append(node('polyline',{points:H.map(p=>x(p[0])+','+y(p[i])).join(' '),fill:'none',stroke:c,'stroke-width':2}));
- for(const [t,a] of [[t0,'start'],[t0+dt,'end']])s.append(node('text',{x:x(t),y:166,fill:'#8b949e','font-size':12,'text-anchor':a},new Date(t*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})))}
+ for(const v of [0,50,100])s.append(node('line',{x1:44,x2:894,y1:y(v),y2:y(v),stroke:'var(--bd)'}),node('text',{x:36,y:y(v)+4,fill:'var(--mu)','font-size':12,'text-anchor':'end'},v+'%'));
+ for(const [i,c] of [[1,'var(--bl)'],[2,'var(--yl)']])s.append(node('polyline',{points:H.map(p=>x(p[0])+','+y(p[i])).join(' '),fill:'none',stroke:c,'stroke-width':2}));
+ for(const [t,a] of [[t0,'start'],[t0+dt,'end']])s.append(node('text',{x:x(t),y:166,fill:'var(--mu)','font-size':12,'text-anchor':a},new Date(t*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'})))}
 async function tick(){try{const r=await fetch('/api/live?since='+(H.length?H[H.length-1][0]:0));if(!r.ok)return;const d=await r.json(),L=d.live;
  H=H.concat(d.pts).slice(-720);if(!L.ts)return;
  gauge(1,Math.round(L.cpu),'нагрузка '+L.load.map(v=>v.toFixed(2)).join(' ')+' · ядер '+L.cores);
@@ -1539,7 +2628,7 @@ def apply(fid, title):
     if any(os.path.islink(p) for p in paths):
         raise ValueError("это символическая ссылка, исправьте вручную")
     source = previous(path) if act == "restore" else None
-    rec = {"time": time.time(), "title": title}
+    rec = {"time": time.time(), "title": title, "tag": svc or ""}
     os.makedirs(ACT, mode=0o700, exist_ok=True)
     record = f"{ACT}/{time.time_ns()}.json"
     save = lambda: open(os.open(record, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w").write(json.dumps(rec))
@@ -1579,18 +2668,23 @@ def apply(fid, title):
         save()
 
 
+def note(title, tag=""):
+    """Запись в журнал действий панели (firewall и т.п.)."""
+    os.makedirs(ACT, mode=0o700, exist_ok=True)
+    with open(os.open(f"{ACT}/{time.time_ns()}.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(json.dumps({"time": time.time(), "title": title, "tag": tag}))
+
+
 def records():
     names = sorted(os.listdir(ACT), reverse=True) if os.path.isdir(ACT) else []
     return [(f"{ACT}/{n}", json.load(open(f"{ACT}/{n}"))) for n in names]
 
 
 def journal():
-    return [{"id": os.path.basename(n)[:-5], **{k: r[k] for k in ("time", "title")}} for n, r in records()[:100]]
-
-
+    return [{"id": os.path.basename(n)[:-5], **{k: r.get(k, "") for k in ("time", "title", "tag")}} for n, r in records()[:100]]
 KB_EOF
 chown root:root /opt/helper/*.py && chmod 644 /opt/helper/*.py
-printf '#!/bin/sh\nexec /usr/bin/python3 -I /opt/helper/helper.py root "$@"\n' > /usr/local/sbin/helper-root
+printf '#!/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nexec /usr/bin/python3 -I /opt/helper/helper.py root "$@"\n' > /usr/local/sbin/helper-root
 chmod 755 /usr/local/sbin/helper-root
 SUDOERS=$(mktemp)
 printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/helper-root\n' "$HUSER" > "$SUDOERS"
@@ -1627,7 +2721,350 @@ EOF
 systemctl disable --now server-doctor 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable helper
-systemctl restart helper
-sleep 2
+
+# ---------- панели: Telemt-Panel и WEB-oc-Panel ----------
+# Проверка установки; при отсутствии — установка из репозиториев (у Telemt-Panel —
+# с выбором версии); интеграцию уже установленных панелей выполняет unify-часть ниже.
+FAILED=0
+
+fetch() {  # fetch URL — выводит содержимое
+  if command -v curl >/dev/null; then curl -fsSL --max-time 120 "$1"
+  elif command -v wget >/dev/null; then wget -qO- -T 120 "$1"
+  else return 127; fi
+}
+unit_installed() {  # unit_installed СЛУЖБА
+  [ -f "/etc/systemd/system/$1.service" ] || [ -f "/lib/systemd/system/$1.service" ] || \
+    systemctl list-unit-files "$1.service" 2>/dev/null | grep -q "^$1\.service"
+}
+ask_yes() {  # ask_yes ENV_СУФФИКС "вопрос" ДЕФОЛТ(1|0) ПЕРЕМЕННАЯ; без терминала вернёт ДЕФОЛТ
+  local _v="" _a="" _hint
+  eval "_v=\${HELPER_$1:-}"
+  case "$_v" in 1|[Yy]|yes|да|Да) eval "$4=1"; return 0;; 0|[Nn]|no|нет|Нет) eval "$4=0"; return 0;; esac
+  if [ "$3" = 1 ]; then _hint="Y/n"; else _hint="y/N"; fi
+  if [ "$TTY" = 0 ]; then eval "$4=$3"; return 0; fi
+  while :; do
+    _a=""
+    { printf '%s [%s]: ' "$2" "$_hint" >/dev/tty; read -r _a </dev/tty; } 2>/dev/null || _a=""
+    case "$_a" in "") eval "$4=$3"; return 0;; [Yy]|да|Да|yes) eval "$4=1"; return 0;; [Nn]|нет|Нет|no) eval "$4=0"; return 0;; esac
+    echo "Ответьте y или n"
+  done
+}
+gh_versions() {  # gh_versions owner/repo — строки "N|тег|дата|(pre)"
+  fetch "https://api.github.com/repos/$1/releases?per_page=100" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    rs = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(rs, list):
+    sys.exit(1)
+n = 0
+for r in rs:
+    if not isinstance(r, dict) or r.get("draft"):
+        continue
+    tag = r.get("tag_name") or ""
+    if not tag:
+        continue
+    n += 1
+    pre = " (pre)" if r.get("prerelease") else ""
+    print("%d|%s|%s|%s" % (n, tag, (r.get("published_at") or "")[:10], pre))
+' || true
+}
+choose_version() {  # choose_version ENV_СУФФИКС owner/repo "заголовок" ПЕРЕМЕННАЯ
+  local _v="" _list _first _tag _in
+  eval "_v=\${HELPER_$1:-}"
+  case "$_v" in latest|"") ;; *) case "$_v" in *[!A-Za-z0-9._-]*) echo "Неверный HELPER_$1: $_v"; exit 1;; esac; eval "$4=$_v"; return 0;; esac
+  _list=$(gh_versions "$2")
+  if [ -z "$_list" ]; then
+    echo "Не удалось получить список релизов $2: установщик выберет последнюю версию сам"
+    eval "$4=latest"
+    return 0
+  fi
+  _first=$(printf '%s\n' "$_list" | awk -F'|' '$4==""{print $2; exit}')
+  [ -n "$_first" ] || _first=$(printf '%s\n' "$_list" | head -n1 | cut -d'|' -f2)
+  echo "$3"
+  printf '%s\n' "$_list" | while IFS='|' read -r _n _tag _date _pre; do
+    printf '  %2s) %-22s %s%s\n' "$_n" "$_tag" "$_date" "$_pre"
+  done
+  if [ "$TTY" = 0 ]; then eval "$4=$_first"; return 0; fi
+  while :; do
+    printf 'Номер или тег (Enter: %s): ' "$_first" >/dev/tty
+    _in=""
+    read -r _in </dev/tty || _in=""
+    case "$_in" in "") eval "$4=$_first"; return 0;; esac
+    _tag=$(printf '%s\n' "$_list" | awk -F'|' -v n="$_in" '$1==n{print $2; exit}')
+    if [ -z "$_tag" ]; then
+      _tag=$(printf '%s\n' "$_list" | awk -F'|' -v t="$_in" '$2==t{print $2; exit}')
+    fi
+    if [ -n "$_tag" ]; then eval "$4=$_tag"; return 0; fi
+    case "$_in" in *[!A-Za-z0-9._-]*) echo "Нет такой версии в списке"; continue;; esac
+    eval "$4=$_in"; return 0
+  done
+}
+
+TP_CFG=${TP_CONFIG_FILE:-/etc/telemt-panel/config.toml}
+OC_ENV=/etc/ocserv-web/env
+INTEGRATE_TP=0; INTEGRATE_OCWEB=0
+
+# ---------- Telemt-Panel ----------
+TP_PRESENT=0
+if unit_installed telemt-panel || [ -f "$TP_CFG" ]; then TP_PRESENT=1; fi
+if [ "$TP_PRESENT" = 1 ]; then
+  echo "Telemt-Panel уже установлена."
+  ask_yes INTEGRATE_TP "Интегрировать Telemt-Panel в Helper? (панель на 127.0.0.1, вход через Helper)" 1 INTEGRATE_TP
+else
+  INSTALL_TP=0
+  ask_yes TP_INSTALL "Установить Telemt-Panel (веб-панель управления Telemt)? " 0 INSTALL_TP
+  if [ "$INSTALL_TP" = 1 ]; then
+    if ! command -v curl >/dev/null && ! command -v wget >/dev/null; then
+      echo "ВНИМАНИЕ: нет curl/wget, установка Telemt-Panel пропущена (apt-get install curl и снова запустите helper.sh)"; FAILED=1
+    else
+      TP_MODE=helper
+      if [ -n "${HELPER_TP_MODE:-}" ]; then
+        case "$HELPER_TP_MODE" in helper|1) TP_MODE=helper;; standalone|2) TP_MODE=standalone;; *) echo "Неверный HELPER_TP_MODE=$HELPER_TP_MODE (helper|standalone)"; exit 1;; esac
+      elif [ "$TTY" = 1 ]; then
+        while :; do
+          ask "Как будет работать Telemt-Panel? 1) через Helper (127.0.0.1, вход через Helper) 2) самостоятельно (слушает наружу, свой вход) [1]: " _m
+          case "${_m:-1}" in 1) TP_MODE=helper; break;; 2) TP_MODE=standalone; break;; *) echo "Введите 1 или 2";; esac
+        done
+      fi
+      TP_TAG=latest
+      choose_version TP_VERSION amirotin/telemt_panel "Доступные версии Telemt-Panel:" TP_TAG
+      TP_REF=main
+      [ "$TP_TAG" != latest ] && TP_REF=$TP_TAG
+      TP_TMP=$(mktemp)
+      if fetch "https://raw.githubusercontent.com/amirotin/telemt_panel/$TP_REF/install.sh" > "$TP_TMP"; then
+        _tp_args=(--lang ru)
+        if [ "$TP_TAG" != latest ]; then _tp_args+=(--version "$TP_TAG"); fi
+        if [ "$TP_MODE" = helper ]; then
+          echo "Ставлю Telemt-Panel $TP_TAG (через Helper: 127.0.0.1:8080, вход через Helper)..."
+          TP_PW=$(openssl rand -hex 16)
+          if TP_LISTEN=127.0.0.1:8080 TP_TLS_MODE=http TP_ADMIN_PASSWORD="$TP_PW" sh "$TP_TMP" "${_tp_args[@]}"; then
+            INTEGRATE_TP=1
+            TP_PRESENT=1
+          else
+            echo "ВНИМАНИЕ: установка Telemt-Panel не удалась, продолжаю без неё: journalctl -u telemt-panel -n 50"; FAILED=1
+          fi
+        else
+          echo "Ставлю Telemt-Panel $TP_TAG (самостоятельный режим: ответьте на вопросы её установщика)..."
+          if sh "$TP_TMP" "${_tp_args[@]}"; then
+            echo "Telemt-Panel установлена как самостоятельная программа (Helper её не трогает)"
+            TP_PRESENT=1
+          else
+            echo "ВНИМАНИЕ: установка Telemt-Panel не удалась, продолжаю без неё"; FAILED=1
+          fi
+        fi
+      else
+        echo "ВНИМАНИЕ: не удалось скачать установщик Telemt-Panel, продолжаю без неё"; FAILED=1
+      fi
+      rm -f "$TP_TMP"
+    fi
+  fi
+fi
+
+# ---------- WEB-oc-Panel ----------
+OCWEB_PRESENT=0
+if unit_installed ocserv-web || [ -f "$OC_ENV" ]; then OCWEB_PRESENT=1; fi
+if [ "$OCWEB_PRESENT" = 1 ]; then
+  echo "WEB-oc-Panel уже установлена."
+  ask_yes INTEGRATE_OCWEB "Интегрировать WEB-oc-Panel в Helper? (панель на 127.0.0.1, вход через Helper)" 1 INTEGRATE_OCWEB
+else
+  INSTALL_OCWEB=0
+  ask_yes OCWEB_INSTALL "Установить WEB-oc-Panel (веб-панель для ocserv)? " 0 INSTALL_OCWEB
+  if [ "$INSTALL_OCWEB" = 1 ]; then
+    if ! command -v occtl >/dev/null; then
+      echo "ВНИМАНИЕ: ocserv не найден (occtl). WEB-oc-Panel требует установленный ocserv: поставьте ocserv и снова запустите helper.sh"; FAILED=1
+    elif ! command -v curl >/dev/null && ! command -v wget >/dev/null; then
+      echo "ВНИМАНИЕ: нет curl/wget, установка WEB-oc-Panel пропущена (apt-get install curl и снова запустите helper.sh)"; FAILED=1
+    else
+      OCWEB_TMP=$(mktemp)
+      if fetch "https://raw.githubusercontent.com/Grafdetorro/web-ocserv-panel/main/install.sh" > "$OCWEB_TMP"; then
+        echo "Ставлю WEB-oc-Panel из репозитория Grafdetorro/web-ocserv-panel (режим спрашивает её установщик)..."
+        OCWEB_OK=0
+        if [ "$TTY" = 1 ]; then
+          bash "$OCWEB_TMP" </dev/tty && OCWEB_OK=1
+        else
+          bash "$OCWEB_TMP" </dev/null && OCWEB_OK=1
+        fi
+        if [ "$OCWEB_OK" = 1 ] && [ -f "$OC_ENV" ]; then
+          if grep -q '^OCW_AUTH=1' "$OC_ENV"; then
+            echo "WEB-oc-Panel установлена как самостоятельная (свой вход по паролю), Helper её не трогает"
+          else
+            INTEGRATE_OCWEB=1
+          fi
+          OCWEB_PRESENT=1
+        elif [ "$OCWEB_OK" = 1 ]; then
+          INTEGRATE_OCWEB=1
+          OCWEB_PRESENT=1
+        else
+          echo "ВНИМАНИЕ: установка WEB-oc-Panel не удалась, продолжаю без неё"; FAILED=1
+        fi
+      else
+        echo "ВНИМАНИЕ: не удалось скачать install.sh WEB-oc-Panel, продолжаю без неё"; FAILED=1
+      fi
+      rm -f "$OCWEB_TMP"
+    fi
+  fi
+fi
+
+# ---------- unify (бывший unify.sh): панели на 127.0.0.1, вход только через Helper ----------
+# Интегрирует только то, что выбрано в вопросах выше (INTEGRATE_TP / INTEGRATE_OCWEB).
+TS=$(date +%Y%m%d-%H%M%S)
+TP_PORT=8080; TP_SCHEME=http; OC_PORT=3000; OC_SCHEME=https
+RESTART_TP=0; RESTART_OC=0
+
+if [ "$INTEGRATE_TP" = 1 ]; then
+  # адрес Helper (нужен telemt-панели: public_url); при заходе по IP public_url не нужен
+  # задать вручную можно и так: PUBLIC_URL=https://домен:порт bash helper.sh
+  if [ -z "${PUBLIC_URL:-}" ] && [ -n "$DOMAIN" ]; then PUBLIC_URL="https://$DOMAIN:$PORT"; fi
+  export PUBLIC_URL
+  if [ -n "$PUBLIC_URL" ]; then echo "telemt-panel: public_url = $PUBLIC_URL"; else echo "Домен Helper не задан: заходите по IP (public_url не нужен)"; fi
+  if [ -f "$TP_CFG" ]; then
+    cp -a "$TP_CFG" "$TP_CFG.bak-$TS"
+    TP_PORT=$(python3 - "$TP_CFG" <<'PYEOF'
+import os, re, sys, tomllib
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+orig = text
+m = re.search(r"(?m)^\[", text)
+head, tail = (text[:m.start()], text[m.start():]) if m else (text, "")
+
+def setkey(block, key, line):
+    pat = re.compile(r"(?m)^[ \t]*#?[ \t]*%s[ \t]*=.*$" % re.escape(key))
+    mm = None
+    for mm in pat.finditer(block):
+        if not mm.group(0).lstrip().startswith("#"):
+            return block[:mm.start()] + line + block[mm.end():]
+    return block.rstrip("\n") + "\n" + line + "\n"
+
+port = 8080
+mm = re.search(r'(?m)^listen[ \t]*=[ \t]*"[^"]*:(\d+)"', head)
+if mm:
+    port = int(mm.group(1))
+head = setkey(head, "listen", 'listen = "127.0.0.1:%d"' % port)
+head = setkey(head, "base_path", 'base_path = "/telemt"')
+head = setkey(head, "trusted_proxies", 'trusted_proxies = ["127.0.0.1/32", "::1/128"]')
+if os.environ.get("PUBLIC_URL"):   # адрес, по которому открывается Helper: без него панель без входа не пускает по домену
+    head = setkey(head, "public_url", 'public_url = "%s"' % os.environ["PUBLIC_URL"].replace('"', ""))
+# вход в панель отключаем: к ней можно попасть только через Helper (там пароль)
+sec = re.search(r"(?ms)^\[auth\][ \t]*\n(.*?)(?=^\[|\Z)", tail)
+if sec:
+    body = sec.group(1)
+    if re.search(r"(?m)^disabled[ \t]*=", body):
+        nb = re.sub(r"(?m)^disabled[ \t]*=.*$", "disabled = true", body, count=1)
+    elif re.search(r"(?m)^#[ \t]*disabled[ \t]*=", body):
+        nb = re.sub(r"(?m)^#[ \t]*disabled[ \t]*=.*$", "disabled = true", body, count=1)
+    else:
+        nb = "disabled = true\n" + body
+    tail = tail[:sec.start(1)] + nb + tail[sec.end(1):]
+else:
+    tail = tail.rstrip("\n") + "\n\n[auth]\ndisabled = true\n"
+# [tls] mode = "http": шифрует Helper, до панели идёт loopback
+sec = re.search(r"(?ms)^\[tls\][ \t]*\n(.*?)(?=^\[|\Z)", tail)
+if sec:
+    body = sec.group(1)
+    nb = re.sub(r'(?m)^mode[ \t]*=.*$', 'mode = "http"', body, count=1) if re.search(r"(?m)^mode[ \t]*=", body) else 'mode = "http"\n' + body
+    tail = tail[:sec.start(1)] + nb + tail[sec.end(1):]
+else:
+    tail = tail.rstrip("\n") + '\n\n[tls]\nmode = "http"\n'
+new = head.rstrip("\n") + "\n\n" + tail if tail else head
+tomllib.loads(new)  # не сохраняем сломанный TOML
+if new != orig:
+    open(path, "w", encoding="utf-8").write(new)
+print(port)
+PYEOF
+) || { echo "Не удалось изменить $TP_CFG (файл не тронут, копия $TP_CFG.bak-$TS). Исправьте его вручную, причина выше."; exit 1; }
+    echo "telemt-panel: $TP_CFG обновлён (резервная копия $TP_CFG.bak-$TS), порт $TP_PORT"
+    RESTART_TP=1
+  else
+    echo "Не найден $TP_CFG: интеграция Telemt-Panel пропущена (установите панель и снова запустите helper.sh)"
+    INTEGRATE_TP=0
+  fi
+elif [ "$TP_PRESENT" = 1 ]; then
+  echo "Telemt-Panel: интеграция не выбрана — панель остаётся самостоятельной, Helper её не трогает"
+fi
+
+if [ "$INTEGRATE_OCWEB" = 1 ]; then
+  if [ -f "$OC_ENV" ]; then
+    cp -a "$OC_ENV" "$OC_ENV.bak-$TS"
+    if grep -q '^OCW_BIND=' "$OC_ENV"; then sed -i 's|^OCW_BIND=.*|OCW_BIND=127.0.0.1|' "$OC_ENV"; else echo 'OCW_BIND=127.0.0.1' >> "$OC_ENV"; fi
+    # самостоятельный режим (OCW_AUTH=1): вход теперь даёт Helper, иначе через вкладку будет 401
+    if grep -q '^OCW_AUTH=1' "$OC_ENV"; then
+      sed -i -e 's|^OCW_AUTH=.*|OCW_AUTH=0|' -e '/^OCW_PASSWORD_HASH=/d' "$OC_ENV"
+      rm -f /etc/ocserv-web.allow-external
+      echo "ocserv-web: собственный вход по паролю отключён (вход даёт Helper; резервная копия $OC_ENV.bak-$TS)"
+    fi
+    OC_PORT=$(sed -n 's/^OCW_PORT=//p' "$OC_ENV" | head -n1); OC_PORT=${OC_PORT:-3000}
+    grep -q '^OCW_TLS_CERT=.' "$OC_ENV" && OC_SCHEME=https || OC_SCHEME=http
+    echo "ocserv-web: OCW_BIND=127.0.0.1, порт $OC_PORT"
+    RESTART_OC=1
+  else
+    echo "Не найден $OC_ENV: интеграция WEB-oc-Panel пропущена (установите панель и снова запустите helper.sh)"
+    INTEGRATE_OCWEB=0
+  fi
+elif [ "$OCWEB_PRESENT" = 1 ]; then
+  echo "WEB-oc-Panel: интеграция не выбрана — панель остаётся самостоятельной (вход по её паролю)"
+fi
+
+# ---------- Helper: порты интегрированных панелей ----------
+install -d /etc/systemd/system/helper.service.d
+if [ "$INTEGRATE_TP" = 1 ] || [ "$INTEGRATE_OCWEB" = 1 ]; then
+  OC_PW=""
+  if [ "$INTEGRATE_OCWEB" = 1 ] && [ -f "$OC_ENV" ]; then OC_PW=$(sed -n 's/^OCW_PASSWORD=//p' "$OC_ENV" | head -n1); fi
+  OC_PW=${OC_PW//\\/\\\\}; OC_PW=${OC_PW//\"/\\\"}; OC_PW=${OC_PW//%/%%}
+  umask 077
+  {
+    echo "[Service]"
+    if [ "$INTEGRATE_TP" = 1 ]; then
+      echo "Environment=HELPER_TELEMT_PORT=$TP_PORT"
+      echo "Environment=HELPER_TELEMT_SCHEME=$TP_SCHEME"
+    fi
+    if [ "$INTEGRATE_OCWEB" = 1 ]; then
+      echo "Environment=HELPER_OCSERV_PORT=$OC_PORT"
+      echo "Environment=HELPER_OCSERV_SCHEME=$OC_SCHEME"
+      if [ -n "$OC_PW" ]; then printf 'Environment="HELPER_OCSERV_PASSWORD=%s"\n' "$OC_PW"; fi  # только для старой панели с паролем
+    fi
+  } > /etc/systemd/system/helper.service.d/panels.conf
+  umask 022
+else
+  rm -f /etc/systemd/system/helper.service.d/panels.conf
+fi
+systemctl daemon-reload
+# сначала Helper с новыми портами, потом панели; отказ одной службы не обрывает скрипт на полпути
+systemctl restart helper || { echo "ВНИМАНИЕ: helper не перезапустился: journalctl -u helper -n 50 --no-pager"; FAILED=1; }
+if [ "$RESTART_TP" = 1 ]; then systemctl restart telemt-panel || { echo "ВНИМАНИЕ: telemt-panel не перезапустился: journalctl -u telemt-panel -n 50 (копия конфига: $TP_CFG.bak-$TS)"; FAILED=1; }; fi
+if [ "$RESTART_OC" = 1 ]; then systemctl restart ocserv-web || { echo "ВНИМАНИЕ: ocserv-web не перезапустился: journalctl -u ocserv-web -n 50 (копия: $OC_ENV.bak-$TS)"; FAILED=1; }; fi
+sleep 5  # панель telemt-panel поднимается не мгновенно — даём время перед проверкой
 systemctl is-active --quiet helper || { echo "Служба не запустилась: journalctl -u helper -n 50 --no-pager"; exit 1; }
+
+echo; echo "Проверка:"
+if [ "$RESTART_TP" = 1 ]; then
+  line=$(ss -Hltn "sport = :$TP_PORT" | awk '{print $4}' | head -n3 | tr '\n' ' ')
+  case "$line" in *0.0.0.0*|*'*:'*|*'[::]'*) echo "  ВНИМАНИЕ: порт $TP_PORT всё ещё слушает снаружи: $line";; *) echo "  порт $TP_PORT: ${line:-не слушает} (только loopback)";; esac
+  code=$(curl -sk -o /dev/null -w '%{http_code}' "http://127.0.0.1:$TP_PORT/telemt/" || true)
+  echo "  telemt-panel http://127.0.0.1:$TP_PORT/telemt/ -> HTTP $code"
+fi
+if [ "$RESTART_OC" = 1 ]; then
+  line=$(ss -Hltn "sport = :$OC_PORT" | awk '{print $4}' | head -n3 | tr '\n' ' ')
+  case "$line" in *0.0.0.0*|*'*:'*|*'[::]'*) echo "  ВНИМАНИЕ: порт $OC_PORT всё ещё слушает снаружи: $line";; *) echo "  порт $OC_PORT: ${line:-не слушает} (только loopback)";; esac
+  code=$(curl -sk -o /dev/null -w '%{http_code}' "$OC_SCHEME://127.0.0.1:$OC_PORT/api/live" || true)
+  case "$code" in
+    200) oc_msg="вход по паролю убран, панель доступна";;
+    401) oc_msg="в панели включен вход по паролю";;
+    *)   oc_msg="панель не ответила — проверьте: journalctl -u ocserv-web -n 50";;
+  esac
+  echo "  ocserv-web $OC_SCHEME://127.0.0.1:$OC_PORT -> HTTP $code ($oc_msg)"
+fi
+
+echo
 echo "Готово: https://${DOMAIN:-IP_СЕРВЕРА}:$PORT"
+if [ "$RESTART_TP" = 1 ] && [ "$RESTART_OC" = 1 ]; then
+  echo "Войдите в Helper — вкладки «Telemt» и «W-oc-P». Панели слушают только loopback: порты $TP_PORT и $OC_PORT в файрволе/у хостера можно закрыть, снаружи нужен только $PORT."
+elif [ "$RESTART_TP" = 1 ]; then
+  echo "Войдите в Helper — вкладка «Telemt». Панель слушает только loopback: порт $TP_PORT в файрволе/у хостера можно закрыть, снаружи нужен только $PORT."
+elif [ "$RESTART_OC" = 1 ]; then
+  echo "Войдите в Helper — вкладка «W-oc-P». Панель слушает только loopback: порт $OC_PORT в файрволе/у хостера можно закрыть, снаружи нужен только $PORT."
+else
+  echo "Панели не интегрированы в Helper: он работает сам по себе. Установить или интегрировать панели можно повторным запуском: bash helper.sh"
+fi
+[ "$FAILED" = 0 ] || exit 1
