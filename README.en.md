@@ -8,6 +8,12 @@ A web panel for looking after a Linux server: monitoring, error analysis, Telegr
 
 Helper is a single window for the [Telemt-Panel](https://github.com/amirotin/telemt_panel) and [WEB-oc-Panel](https://github.com/Grafdetorro/web-ocserv-panel) control panels: they listen on `127.0.0.1` only (no ports exposed), while Helper provides login and HTTPS — both panels open as its tabs, behind a single password. `helper.sh` can install the panels and wire them up itself (see "Panels managed by Helper"). Without Helper both panels work standalone.
 
+## Screenshots
+
+| Status | Settings | Firewall |
+| --- | --- | --- |
+| [![Status](screenshots/helper_1_status.png)](screenshots/helper_1_status.png) | [![Settings](screenshots/helper_2_settings.png)](screenshots/helper_2_settings.png) | [![Firewall](screenshots/helper_3_firewall.png)](screenshots/helper_3_firewall.png) |
+
 ## Tabs
 
 | Tab | Contents |

@@ -8,6 +8,12 @@
 
 Helper — единое окно для панелей управления [Telemt-Panel](https://github.com/amirotin/telemt_panel) и [WEB-oc-Panel](https://github.com/Grafdetorro/web-ocserv-panel): они слушают только `127.0.0.1` (порты наружу не открываются), а вход и HTTPS даёт Helper — обе панели открываются его вкладками, одним паролем. Установить панели и связать их с Helper может сам `helper.sh` (раздел «Панели под управлением Helper»). Без Helper обе панели работают самостоятельно.
 
+## Скриншоты
+
+| Статус | Настройки | Firewall |
+| --- | --- | --- |
+| [![Статус](screenshots/helper_1_status.png)](screenshots/helper_1_status.png) | [![Настройки](screenshots/helper_2_settings.png)](screenshots/helper_2_settings.png) | [![Firewall](screenshots/helper_3_firewall.png)](screenshots/helper_3_firewall.png) |
+
 ## Вкладки
 
 | Вкладка | Что на ней |
