@@ -2062,9 +2062,10 @@ class H(BaseHTTPRequestHandler):
                 body += proxy.stub(pre, st)
             else:
                 sync = """<script>addEventListener('message',e=>{if(e.origin!==location.origin||!e.data||!e.data.helperTheme)return;const m=e.data.helperTheme,h=document.documentElement,c=h.getAttribute('data-th');if((c=='light'?'light':'dark')===m)return;h.setAttribute('data-th',m);try{localStorage.setItem('helper_th',m);localStorage.setItem('ocw_th',m)}catch(x){}fetch('/theme',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','X-Ajax':'1'},body:new URLSearchParams({csrf:'CSRF',t:m})})})</script>""".replace("CSRF", s[0])
-                body += (sync + f'<style>body{{max-width:none}}</style><iframe class="pf" src="{pre}/" style="width:100%;height:calc(100vh - var(--hh,58px) - 70px);min-height:480px;'
+                start = pre + ("/overview" if pre == "/telemt" else "/")   # telemt-panel по "/" открывает «Пользователи», а нужна «Сводка»
+                body += (sync + f'<style>body{{max-width:none}}</style><iframe class="pf" src="{start}" style="width:100%;height:calc(100vh - var(--hh,58px) - 70px);min-height:480px;'
                          f'border:0;border-radius:12px;margin-top:12px;background:var(--bg)" allow="clipboard-write"></iframe>'
-                         f'<small><a href="{pre}/" target="_blank">Открыть в отдельной вкладке</a></small>')
+                         f'<small><a href="{start}" target="_blank">Открыть в отдельной вкладке</a></small>')
         else:
             kinds = ("ОШИБКА", "ВНИМАНИЕ", "OK")
             errors, warns = (sum(r[0] == k for r in state["res"]) for k in kinds[:2])
