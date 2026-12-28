@@ -1,6 +1,6 @@
 # Helper
 
-> **Version 1.0.0-h-beta.1 — beta.** Errors and minor behavior changes are possible until 1.0.0. See what's new in [CHANGELOG.md](CHANGELOG.md) and the release process in [RELEASING.md](RELEASING.md). Русская версия: [README.md](README.md).
+> **Version 1.0.0-h-beta.2 — beta.** Errors and minor behavior changes are possible until 1.0.0. See what's new in [CHANGELOG.md](CHANGELOG.md) and the release process in [RELEASING.md](RELEASING.md). Русская версия: [README.md](README.md).
 
 ## What it is
 
@@ -60,7 +60,7 @@ The script installs `openssl`, `sudo` and `certbot` itself if missing.
 ## Installation
 
 ```bash
-git clone --branch v1.0.0-h-beta.1 --depth 1 https://github.com/Grafdetorro/helper.git
+git clone --branch v1.0.0-h-beta.2 --depth 1 https://github.com/Grafdetorro/helper.git
 cd helper
 sudo bash helper.sh
 ```
@@ -68,7 +68,7 @@ sudo bash helper.sh
 Or as a one-liner (review the script before piping it):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Grafdetorro/helper/v1.0.0-h-beta.1/helper.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Grafdetorro/helper/v1.0.0-h-beta.2/helper.sh | sudo bash
 ```
 
 The script asks for:

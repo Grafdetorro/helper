@@ -1,6 +1,6 @@
 # Helper
 
-> **Версия 1.0.0-h-beta.1 — бета.** До выхода 1.0.0 возможны ошибки и небольшие изменения поведения. Что нового и что изменилось — в [CHANGELOG.md](CHANGELOG.md). Как выпускается версия — в [RELEASING.md](RELEASING.md). English version: [README.en.md](README.en.md).
+> **Версия 1.0.0-h-beta.2 — бета.** До выхода 1.0.0 возможны ошибки и небольшие изменения поведения. Что нового и что изменилось — в [CHANGELOG.md](CHANGELOG.md). Как выпускается версия — в [RELEASING.md](RELEASING.md). English version: [README.en.md](README.en.md).
 
 ## Что это
 
@@ -60,7 +60,7 @@ Helper — единое окно для панелей управления [Tel
 ## Установка
 
 ```bash
-git clone --branch v1.0.0-h-beta.1 --depth 1 https://github.com/Grafdetorro/helper.git
+git clone --branch v1.0.0-h-beta.2 --depth 1 https://github.com/Grafdetorro/helper.git
 cd helper
 sudo bash helper.sh
 ```
@@ -68,7 +68,7 @@ sudo bash helper.sh
 Или одной командой (перед установкой можно просмотреть скрипт):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Grafdetorro/helper/v1.0.0-h-beta.1/helper.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Grafdetorro/helper/v1.0.0-h-beta.2/helper.sh | sudo bash
 ```
 
 Скрипт спросит:
