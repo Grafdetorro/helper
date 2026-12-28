@@ -676,7 +676,7 @@ BASE = os.getenv("HELPER_DIR", "/var/lib/helper")
 CONF, HIST = BASE + "/config.json", os.getenv("HELPER_HIST", "/opt/helper/history")
 ROOT = os.getenv("HELPER_ROOT", "sudo -n /usr/local/sbin/helper-root").split()
 FILES = list(kb.CONFIGS.values())
-cfg = {"name": "Мой сервер", "offset": 0, "services": list(doctor.SERVICES), "domains": [], "token": "", "chat": "", "salt": "", "hash": "", "report": "", "known": [], "ai_url": "", "ai_key": "", "ai_model": "", "domain": "", "last_ping": 0, "seen": False, "theme": "dark"}
+cfg = {"name": "Мой сервер", "offset": 0, "services": list(doctor.SERVICES), "domains": [], "token": "", "chat": "", "salt": "", "hash": "", "report": "", "daily": False, "known": [], "ai_url": "", "ai_key": "", "ai_model": "", "domain": "", "last_ping": 0, "seen": False, "theme": "dark"}
 state = {"res": [], "at": "-", "ping": time.time()}
 sessions, fails = {}, {}
 lock, login_lock = threading.RLock(), threading.Lock()
@@ -864,7 +864,7 @@ def monitor():
                 if msg and send(msg):
                     cfg["known"] = list(bad)
                 today = time.strftime("%Y-%m-%d")
-                if time.localtime().tm_hour >= 21 and cfg["report"] != today:
+                if cfg.get("daily") and time.localtime().tm_hour >= 21 and cfg["report"] != today:
                     if send(f"Сводка: ошибок {len(bad)}\n" + "\n".join(bad.values())):
                         cfg["report"] = today
                 save()
@@ -1372,17 +1372,37 @@ def fw_list():
 
 def fw_del(arg):
     d = json.loads(arg)
+    ids = d.get("ids") or ([d["id"]] if d.get("id") else [])
+    if not ids:
+        raise ValueError("отметьте правила для удаления")
     pol, rules = fw_parse()
-    r = next((x for x in rules if x["id"] == d.get("id")), None)
-    if not r:
-        raise ValueError("список правил изменился, обновите страницу")
-    if not r["edit"]:
-        raise ValueError("это служебное правило (переход в другую цепочку), удалять его здесь нельзя")
-    if r["target"] == "ACCEPT" and r["chain"] == "INPUT" and hits(r["port"], protected_ports(d.get("protect", []))) and not d.get("force"):
-        raise ValueError("правило открывает доступ к панели или SSH, удаление нужно подтвердить")
-    _ipt("-D", r["chain"], *r["tokens"])
-    kb.note(f"Firewall: удалено правило {r['chain']} #{r['n']}: {r['raw'][:160]}", "iptables")
-    return {"msg": f"Правило удалено ({r['chain']} #{r['n']}). Чтобы оно не вернулось после перезагрузки, нажмите «Сохранить правила»."}
+    byid = {x["id"]: x for x in rules}
+    picked = []
+    for i in dict.fromkeys(ids):  # без повторов, порядок сохраняем
+        r = byid.get(i)
+        if not r:
+            raise ValueError("список правил изменился, обновите страницу")
+        if not r["edit"]:
+            raise ValueError("среди выбранных есть служебное правило (переход в другую цепочку), его удалять нельзя")
+        picked.append(r)
+    prot = protected_ports(d.get("protect", []))
+    if not d.get("force") and any(r["target"] == "ACCEPT" and r["chain"] == "INPUT" and hits(r["port"], prot) for r in picked):
+        raise ValueError("среди выбранных есть правило, открывающее доступ к панели или SSH, удаление нужно подтвердить")
+    done = []
+    try:
+        for r in picked:  # удаляем по содержимому правила, поэтому сдвиг номеров не мешает
+            _ipt("-D", r["chain"], *r["tokens"])
+            done.append(r)
+    except ValueError as e:
+        if done:
+            kb.note("Firewall: удалено правил: %d. " % len(done) + "; ".join(f"{r['chain']} #{r['n']}: {r['raw'][:80]}" for r in done)[:500], "iptables")
+            raise ValueError(f"удалено {len(done)} из {len(picked)}, дальше ошибка: {e}")
+        raise
+    kb.note("Firewall: удалено правил: %d. " % len(done) + "; ".join(f"{r['chain']} #{r['n']}: {r['raw'][:80]}" for r in done)[:500], "iptables")
+    tail = "Чтобы они не вернулись после перезагрузки, нажмите «Сохранить правила»."
+    if len(done) == 1:
+        return {"msg": f"Правило удалено ({done[0]['chain']} #{done[0]['n']}). " + tail}
+    return {"msg": f"Удалено правил: {len(done)}. " + tail}
 
 
 def fw_add(arg):
@@ -1671,7 +1691,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .sw i{width:38px;height:20px;border-radius:5px;border:1px solid #8886;background:linear-gradient(90deg,var(--s1) 0 40%,var(--s2) 40% 75%,var(--s3) 75%)}.sw.on{border-color:var(--bl);box-shadow:0 0 0 1px var(--bl)}
 .fwt{width:100%;border-collapse:collapse;font-size:13px}.fwt th{color:var(--mu);font-weight:500;text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd)}
 .fwt td{padding:6px 8px;border-bottom:1px solid var(--bd);vertical-align:top}.fwt tr.sel td{background:color-mix(in srgb,var(--ac) 18%,transparent)}
-.fwt tr.sys td{color:var(--mu)}.fwt input[type=radio]{width:auto;margin:0}.fwt .ac{color:var(--gr);font-weight:600}.fwt .dr{color:var(--rd);font-weight:600}
+.fwt tr.sys td{color:var(--mu)}.fwt input[type=radio],.fwt input[type=checkbox]{width:auto;margin:0}.fwt .ac{color:var(--gr);font-weight:600}.fwt .dr{color:var(--rd);font-weight:600}
+.opt{display:flex;gap:8px;align-items:center;margin:8px 0}.opt input{width:auto;margin:0}
 .fwscroll{overflow-x:auto;margin:8px 0}.fwf{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:6px}.fwf label{display:block;color:var(--mu);font-size:12px}
 .fwtabs{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.fwtabs button{width:auto;padding:5px 12px}
 html{scroll-behavior:smooth}
@@ -1711,7 +1732,7 @@ button,select,input,textarea{min-height:44px}input[type=radio],input[type=checkb
 .fwt td::before{color:var(--mu);text-align:left;flex:none}
 .fwt td:nth-child(1)::before{content:'Выбрать'}.fwt td:nth-child(2)::before{content:'Цепочка'}.fwt td:nth-child(3)::before{content:'№'}.fwt td:nth-child(4)::before{content:'Действие'}
 .fwt td:nth-child(5)::before{content:'Протокол'}.fwt td:nth-child(6)::before{content:'Порт'}.fwt td:nth-child(7)::before{content:'Адрес'}.fwt td:nth-child(8)::before{content:'Прочее'}
-.fwt td:empty{display:none}.fwt input[type=radio]{width:22px;height:22px}
+.fwt td:empty{display:none}.fwt input[type=radio],.fwt input[type=checkbox]{width:22px;height:22px}
 .pf{margin-left:-10px;width:calc(100% + 20px)!important;border-radius:0!important}
 pre{font-size:11px}
 }
@@ -1774,7 +1795,14 @@ def command(text):
         bad = [("🔴 " if l == "ОШИБКА" else "🟡 ") + (f"{d['title']}: {t}" if d else t) for l, t, _, d in state["res"] if l != "OK" and "в РФ" not in t and "из РФ" not in t]
         units = "\n".join(f"{'🟢' if doctor.run('systemctl', 'is-active', n)[1] == 'active' else '🔴'} {n}" for n in cfg["services"]
                           if doctor.prop(n, "LoadState") == "loaded")
-        return f"Проверено {state['at']}\n{rf_status()}\n\n{units}\n\n" + ("\n".join(bad) or "Проблем не найдено ✅")
+        rf = rf_status()
+        rf_bad = rf.startswith("🔴")
+        if bad or rf_bad:
+            verdict = "🔴 Есть проблемы" if (bad or rf_bad) else ""
+        else:
+            verdict = "🟢 Всё в порядке" if rf.startswith("🟢") else "🟢 На сервере всё в порядке (доступ из РФ не проверяется)"
+        tail = "\n".join(bad) or ("На самом сервере проблем нет, но из РФ он сейчас не отвечает ⚠️" if rf_bad else "Проблем не найдено ✅")
+        return f"{verdict}\nПроверено {state['at']}\n{rf}\n\n{units}\n\n{tail}"
     if cmd[1:] in RESTART:
         unit, title = RESTART[cmd[1:]]
         if doctor.prop(unit, "LoadState") != "loaded":
@@ -1833,7 +1861,7 @@ def fw_card(token, d, err=""):
         who = " ".join(x for x in (("in " + r["src"]) if r["src"] else "", ("out " + r["dst"]) if r["dst"] else "", r["set"]) if x) or "любой"
         more = " ".join(x for x in (("вх. " + r["in"]) if r["in"] else "", ("исх. " + r["out"]) if r["out"] else "", ("состояние " + r["state"]) if r["state"] else "", ("«" + r["comment"] + "»") if r["comment"] else "") if x)
         danger = "1" if r["target"] == "ACCEPT" and r["chain"] == "INPUT" and hits(r["port"], prot) else "0"
-        pick = f'<input type="radio" name="id" value="{E(r["id"])}" data-danger="{danger}" aria-label="Выбрать правило">' if r["edit"] else "🔒"
+        pick = f'<input type="checkbox" name="id" value="{E(r["id"])}" data-danger="{danger}" aria-label="Выбрать правило">' if r["edit"] else "🔒"
         rows += (f'<tr data-ch="{r["chain"]}" class="{"" if r["edit"] else "sys"}" title="{E(r["raw"])}"><td>{pick}</td><td>{r["chain"]}</td><td>{r["n"]}</td><td class="{tgt[0]}">{E(tgt[1])}</td>'
                  f'<td>{E(r["proto"] or "любой")}</td><td>{E(r["port"] or "любой")}</td><td>{E(who)}</td><td>{E(more)}</td></tr>')
     saved = {None: "файл сохранённых правил ещё не создан", True: "✓ сохранено, совпадает с текущими", False: "⚠ есть несохранённые изменения: после перезагрузки они пропадут"}[d["saved"]]
@@ -1841,11 +1869,11 @@ def fw_card(token, d, err=""):
     ch = lambda k, lbl: f'<button type="button" class="off" data-f="{k}">{lbl}</button>'
     opt = lambda items: "".join(f'<option value="{k}">{E(v)}</option>' for k, v in items)
     warn = '<p><small>⚠ Включён ufw: правила, добавленные напрямую в iptables, ufw может сбросить. Лучше управлять ими через ufw.</small></p>' if d["ufw"] else ""
-    return (f'<div class="c" id="fwc"><b>Firewall (IPv4, iptables)</b><small>Политики: {E(pol)}. Выберите правило и нажмите «Удалить». 🔒 — служебные переходы, их менять нельзя.</small>{warn}'
+    return (f'<div class="c" id="fwc"><b>Firewall (IPv4, iptables)</b><small>Политики: {E(pol)}. Отметьте одно или несколько правил и нажмите «Удалить выбранные» (галочка в шапке выбирает все видимые). 🔒 — служебные переходы, их менять нельзя.</small>{warn}'
             f'<div class="fwtabs">{ch("", "Все")}{ch("INPUT", "INPUT входящие")}{ch("FORWARD", "FORWARD проходящие")}{ch("OUTPUT", "OUTPUT исходящие")}</div>'
             f'<form method="post" action="/fw/del" id="fwdel">{token}<input type="hidden" name="force" value="0">'
-            f'<div class="fwscroll"><table class="fwt"><thead><tr><th></th><th>Цепочка</th><th>№</th><th>Действие</th><th>Протокол</th><th>Порт</th><th>Адрес</th><th>Прочее</th></tr></thead><tbody>{rows}</tbody></table></div>'
-            f'<button id="fwb" disabled>Удалить выбранное правило</button></form>'
+            f'<div class="fwscroll"><table class="fwt"><thead><tr><th><input type=\"checkbox\" id=\"fwall\" title=\"Выбрать все видимые\" aria-label=\"Выбрать все видимые\"></th><th>Цепочка</th><th>№</th><th>Действие</th><th>Протокол</th><th>Порт</th><th>Адрес</th><th>Прочее</th></tr></thead><tbody>{rows}</tbody></table></div>'
+            f'<button id="fwb" disabled>Удалить выбранные</button></form>'
             f'<details style="margin-top:12px"><summary><b>Добавить правило</b></summary><form method="post" action="/fw/add">{token}<datalist id="fwsets">{sets}</datalist>'
             f'<div class="fwf"><div><label>Тип (цепочка)</label><select name="chain">{opt([("INPUT", "INPUT: входящие"), ("FORWARD", "FORWARD: проходящие"), ("OUTPUT", "OUTPUT: исходящие")])}</select></div>'
             f'<div><label>Протокол</label><select name="proto">{opt([("tcp", "tcp"), ("udp", "udp"), ("all", "любой (без порта)")])}</select></div>'
@@ -1856,11 +1884,7 @@ def fw_card(token, d, err=""):
             f'<p><label><input type="checkbox" name="force" value="1" style="width:auto"> Подтверждаю риск, если правило затрагивает доступ к панели или SSH</label></p>'
             f'<button>Добавить правило</button><small>Для OUTPUT адрес считается адресом назначения. Правило действует сразу, но до сохранения пропадёт после перезагрузки.</small></form></details>'
             f'<form method="post" action="/fw/save" style="margin-top:12px">{token}<button class="off">Сохранить правила на диск</button><small>{E(saved)}</small></form></div>'
-            '<script>(()=>{const c=document.getElementById("fwc"),b=document.getElementById("fwb"),f=document.getElementById("fwdel");'
-            'c.addEventListener("change",e=>{if(e.target.name!="id")return;b.disabled=false;c.querySelectorAll("tr").forEach(t=>t.classList.remove("sel"));e.target.closest("tr").classList.add("sel")});'
-            'c.querySelectorAll("[data-f]").forEach(x=>x.onclick=()=>{c.querySelectorAll("tbody tr").forEach(t=>t.hidden=!!x.dataset.f&&t.dataset.ch!=x.dataset.f)});'
-            'f.onsubmit=()=>{const r=f.querySelector("input[name=id]:checked");if(!r)return false;const d=r.dataset.danger=="1";'
-            'if(!confirm(d?"Это правило открывает доступ к панели или SSH. После удаления вы можете потерять доступ к серверу. Удалить?":"Удалить выбранное правило?"))return false;f.force.value=d?"1":"0"}})()</script>')
+            '<script>(()=>{const c=document.getElementById("fwc"),b=document.getElementById("fwb"),f=document.getElementById("fwdel"),all=document.getElementById("fwall");const boxes=()=>[...f.querySelectorAll("input[name=id]")];const upd=()=>{const s=boxes().filter(x=>x.checked);b.disabled=!s.length;b.textContent=s.length?"Удалить выбранные ("+s.length+")":"Удалить выбранные";boxes().forEach(x=>x.closest("tr").classList.toggle("sel",x.checked));const v=boxes().filter(x=>!x.closest("tr").hidden);all.checked=v.length>0&&v.every(x=>x.checked)};c.addEventListener("change",e=>{if(e.target===all){boxes().forEach(x=>{if(!x.closest("tr").hidden)x.checked=all.checked})}else if(e.target.name!="id")return;upd()});c.querySelectorAll("[data-f]").forEach(x=>x.onclick=()=>{c.querySelectorAll("tbody tr").forEach(t=>{t.hidden=!!x.dataset.f&&t.dataset.ch!=x.dataset.f;if(t.hidden){const i=t.querySelector("input[name=id]");if(i)i.checked=false}});upd()});f.onsubmit=()=>{const s=boxes().filter(x=>x.checked);if(!s.length)return false;const d=s.some(x=>x.dataset.danger=="1");if(!confirm(d?"Среди выбранных есть правило, которое открывает доступ к панели или SSH. После удаления вы можете потерять доступ к серверу. Удалить правил: "+s.length+"?":"Удалить правил: "+s.length+"?"))return false;f.force.value=d?"1":"0"};upd()})()</script>')
 
 
 TLS = []
@@ -1973,7 +1997,7 @@ class H(BaseHTTPRequestHandler):
             sw += f'<button name="t" value="system" class="sw{" on" if cur == "system" else ""}" style="--s1:#0d1117;--s2:#ffffff;--s3:#58a6ff"><i></i>Как в системе</button>'
             body += form("/theme", f'<div class="c"><b>Оформление</b><small>Тема применяется ко всем вкладкам: Helper, Telemt и W-oc-P</small><div class="sws">{sw}</div></div>')
             body += form("/save", f'<div class="c"><b>Домены для проверки HTTPS</b><small>По одному в строке, можно с портом</small><textarea name="d" rows="4">{E(chr(10).join(cfg["domains"]))}</textarea></div>'
-                         f'<div class="c"><b>Уведомления в Telegram</b><small>Имя сервера в сообщениях. Список команд бота: /help</small><input name="name" value="{E(cfg["name"])}"><input type="password" name="token" placeholder="Токен бота (пусто = не менять)"><input name="chat" placeholder="chat_id" value="{E(cfg["chat"])}"></div>'
+                         f'<div class="c"><b>Уведомления в Telegram</b><small>Имя сервера в сообщениях. Список команд бота: /help</small><input name="name" value="{E(cfg["name"])}"><input type="password" name="token" placeholder="Токен бота (пусто = не менять)"><input name="chat" placeholder="chat_id" value="{E(cfg["chat"])}"><label class="opt"><input type="checkbox" name="daily" value="1" {"checked" if cfg.get("daily") else ""}> Присылать вечернюю сводку (после 21:00)</label><small>Об ошибках бот пишет сразу, независимо от этой галочки.</small></div>'
                          f'<div class="c"><b>ИИ-разбор ошибок (API)</b><small>OpenAI-совместимый API. Адрес вида https://сервис/v1. Пустой адрес выключает и удаляет ключ.</small><input name="ai_url" placeholder="Адрес API (https://…)" value="{E(cfg["ai_url"])}"><input type="password" name="ai_key" placeholder="Ключ API (пусто = не менять)"><input name="ai_model" placeholder="Название модели" value="{E(cfg["ai_model"])}"></div><p><button>Сохранить и отправить тест</button></p>')
             cert_refresh(True)
             kind, cdom, _ = cert_info()
@@ -2172,7 +2196,8 @@ class H(BaseHTTPRequestHandler):
         if self.path in ("/fw/del", "/fw/add", "/fw/save"):
             try:
                 keep = {"chain", "proto", "port", "src", "action", "pos", "id"}
-                arg = json.dumps({**{k: get(k).strip() for k in keep}, "force": get("force") == "1", "protect": [os.getenv("HELPER_PORT", "4000")]})
+                arg = json.dumps({**{k: get(k).strip() for k in keep}, "ids": [x.strip() for x in q.get("id", []) if x.strip()],
+                                  "force": get("force") == "1", "protect": [os.getenv("HELPER_PORT", "4000")]})
                 state["msg"] = root({"/fw/del": "fw-del", "/fw/add": "fw-add", "/fw/save": "fw-save"}[self.path], arg)["msg"]
                 refresh_soon()
             except Exception as e:
@@ -2233,6 +2258,7 @@ class H(BaseHTTPRequestHandler):
                     cfg["ai_url"] = url if url.startswith("https://") else ""
                     cfg["ai_key"] = (get("ai_key").strip() or cfg["ai_key"]) if cfg["ai_url"] else ""
                     cfg["ai_model"] = get("ai_model").strip()[:100]
+                    cfg["daily"] = get("daily") == "1"
                     save()
                     send("тестовое сообщение")
                 elif self.path == "/fix":
